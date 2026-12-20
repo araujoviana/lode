@@ -28,9 +28,9 @@ pub const LOOKUP_MAGIC: &[u8; 4] = b"LDTG";
 pub const LOOKUP_VERSION: u32 = 1;
 pub const MANIFEST_VERSION: u32 = 1;
 
-const LOOKUP_HEADER_LEN: usize = 4 + 4 + 4; // magic + version + count
-const LOOKUP_ENTRY_LEN: usize = 4 + 8 + 4 + 4; // tri + off + byte_len + doc_count = 20
-const DOCS_HEADER_LEN: usize = 4; // count
+pub(crate) const LOOKUP_HEADER_LEN: usize = 4 + 4 + 4; // magic + version + count
+pub(crate) const LOOKUP_ENTRY_LEN: usize = 4 + 8 + 4 + 4; // tri + off + byte_len + doc_count = 20
+pub(crate) const DOCS_HEADER_LEN: usize = 4; // count
 
 /// Metadata persisted in `manifest.json` for a single immutable segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,15 +99,33 @@ impl DiskSegment {
     /// Open and fully verify a segment's three mmap'd files against `meta`.
     pub fn open(base_dir: &Path, meta: &SegmentMeta) -> Result<Self> {
         let seg_dir = segment_dir(base_dir, meta.generation);
-        let lookup_file = File::open(seg_dir.join("lookup.bin")).map_err(|e| {
-            LodeError::IndexCorrupt(format!("missing seg_{}/lookup.bin: {e}", meta.generation))
+        let dir_meta = fs::symlink_metadata(&seg_dir).map_err(|e| {
+            LodeError::IndexCorrupt(format!("missing seg_{}: {e}", meta.generation))
         })?;
-        let postings_file = File::open(seg_dir.join("postings.bin")).map_err(|e| {
-            LodeError::IndexCorrupt(format!("missing seg_{}/postings.bin: {e}", meta.generation))
-        })?;
-        let docs_file = File::open(seg_dir.join("docs.bin")).map_err(|e| {
-            LodeError::IndexCorrupt(format!("missing seg_{}/docs.bin: {e}", meta.generation))
-        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(LodeError::IndexCorrupt(format!(
+                "seg_{} is not a regular directory",
+                meta.generation
+            )));
+        }
+        let open_regular = |name: &str| -> Result<File> {
+            let p = seg_dir.join(name);
+            let m = fs::symlink_metadata(&p).map_err(|e| {
+                LodeError::IndexCorrupt(format!("missing seg_{}/{name}: {e}", meta.generation))
+            })?;
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(LodeError::IndexCorrupt(format!(
+                    "seg_{}/{name} is not a regular file",
+                    meta.generation
+                )));
+            }
+            File::open(&p).map_err(|e| {
+                LodeError::IndexCorrupt(format!("unreadable seg_{}/{name}: {e}", meta.generation))
+            })
+        };
+        let lookup_file = open_regular("lookup.bin")?;
+        let postings_file = open_regular("postings.bin")?;
+        let docs_file = open_regular("docs.bin")?;
 
         let lookup = mmap_readonly(&lookup_file)?;
         let postings = mmap_readonly(&postings_file)?;
@@ -215,6 +233,28 @@ impl DiskSegment {
             let tri = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             f(tri);
         }
+    }
+
+    #[inline]
+    pub(crate) fn trigram_count(&self) -> usize {
+        self.meta.trigram_count as usize
+    }
+
+    /// Return `(trigram, encoded_postings)` for the sorted entry at `idx`.
+    pub(crate) fn entry_at(&self, idx: usize) -> Option<(u32, &[u8])> {
+        if idx >= self.trigram_count() {
+            return None;
+        }
+        let base = LOOKUP_HEADER_LEN + idx * LOOKUP_ENTRY_LEN;
+        let chunk = self.lookup.as_slice().get(base..base + LOOKUP_ENTRY_LEN)?;
+        let tri = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let off = u64::from_le_bytes([
+            chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11],
+        ]) as usize;
+        let byte_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) as usize;
+        let end = off.checked_add(byte_len)?;
+        let slice = self.postings.as_slice().get(off..end)?;
+        Some((tri, slice))
     }
 
     /// Return all sorted, unique raw `DocId`s stored in this segment.

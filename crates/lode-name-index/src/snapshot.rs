@@ -544,6 +544,13 @@ impl NameIndex {
     /// Verifies magic bytes, version, exact file length, and the full BLAKE3
     /// checksum before decoding any field.
     pub fn load_snapshot(path: &Path) -> Result<(Self, Vec<Checkpoint>)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(LodeError::IndexCorrupt(format!(
+                "snapshot path is not a regular file: {}",
+                path.display()
+            )));
+        }
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < (HEADER_LEN + HASH_LEN) as u64 {

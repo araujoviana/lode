@@ -3,10 +3,12 @@
 //! The multiply-xorshift [`TrigramHasher`] is adapted from `microsoft/tgrep`
 //! (MIT License, copyright Microsoft Corporation / Shengyu Fu).
 
+pub mod external;
 pub mod segment;
 pub mod verify;
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
@@ -20,6 +22,7 @@ pub use lode_core::varint::{read_varint, write_varint};
 use lode_core::{DocId, LodeError, Result, TrigramPlan, pack_trigram_lower};
 use roaring::RoaringBitmap;
 
+use external::SegmentStreamWriter;
 use segment::{
     DiskSegment, MANIFEST_VERSION, Manifest, parse_gen_name, read_regular_bounded, segment_dir,
     try_cleanup_paths, write_segment,
@@ -27,6 +30,13 @@ use segment::{
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOMBSTONES_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default number of immutable segments at which [`ContentIndex::should_compact`]
+/// recommends compaction.
+pub const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
+
+pub use external::{DEFAULT_MEMORY_BUDGET_BYTES, ExternalSegmentBuilder};
+pub use segment::SegmentMeta;
 pub use verify::{CompiledMatcher, ContentMatcher, ContentTerm};
 
 /// Fast multiply-xorshift hasher tuned for 24-bit packed trigram keys.
@@ -90,6 +100,16 @@ fn extract_trigrams_into(bytes: &[u8], set: &mut HashSet<u32, BuildTrigramHasher
     }
 }
 
+/// Extract unique ASCII-lowercased trigrams from `text` (plus full
+/// Unicode-lowercased trigrams when `text` contains non-ASCII bytes).
+pub(crate) fn extract_unique_trigrams_into(text: &str, set: &mut HashSet<u32, BuildTrigramHasher>) {
+    extract_trigrams_into(text.as_bytes(), set);
+    if !text.is_ascii() {
+        let lower = text.to_lowercase();
+        extract_trigrams_into(lower.as_bytes(), set);
+    }
+}
+
 /// Result of querying the trigram index with a [`TrigramPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateSet {
@@ -131,11 +151,7 @@ impl ContentIndex {
     pub fn index_text(&mut self, doc_id: DocId, text: &str) {
         let raw_id = doc_id.0;
         let mut tris: HashSet<u32, BuildTrigramHasher> = HashSet::default();
-        extract_trigrams_into(text.as_bytes(), &mut tris);
-        if !text.is_ascii() {
-            let lower = text.to_lowercase();
-            extract_trigrams_into(lower.as_bytes(), &mut tris);
-        }
+        extract_unique_trigrams_into(text, &mut tris);
 
         for tri in tris {
             match self.last_doc.get(&tri).copied() {
@@ -212,13 +228,25 @@ impl ContentIndex {
         &self.indexed_docs
     }
 
+    pub fn contains_doc(&self, doc_id: DocId) -> bool {
+        if self.indexed_docs.contains(&doc_id) {
+            return true;
+        }
+        self.segments
+            .iter()
+            .any(|seg| seg.docs().binary_search(&doc_id.0).is_ok())
+    }
+
     pub fn remove_doc(&mut self, doc_id: DocId) {
-        self.tombstones.insert(doc_id.0);
+        // Avoid recording phantom tombstones for non-content docs (dirs, binaries, excluded).
+        if self.contains_doc(doc_id) {
+            self.tombstones.insert(doc_id.0);
+        }
     }
 
     pub fn remove_docs(&mut self, doc_ids: &[DocId]) {
         for &doc_id in doc_ids {
-            self.tombstones.insert(doc_id.0);
+            self.remove_doc(doc_id);
         }
     }
 
@@ -246,6 +274,287 @@ impl ContentIndex {
     #[inline]
     pub fn segment_count(&self) -> usize {
         self.segments.len()
+    }
+
+    /// Return the next unused generation counter for externally built segments.
+    #[inline]
+    pub fn next_generation(&self) -> u64 {
+        self.next_gen
+    }
+
+    /// Open and attach an externally built immutable segment described by `meta`.
+    ///
+    /// Rejects duplicate segment generations and advances `next_gen` past
+    /// `meta.generation`.
+    pub fn ingest_segment(&mut self, dir: &Path, meta: &SegmentMeta) -> Result<()> {
+        if self
+            .segments
+            .iter()
+            .any(|s| s.meta().generation == meta.generation)
+        {
+            return Err(LodeError::IndexCorrupt(format!(
+                "duplicate segment generation {}",
+                meta.generation
+            )));
+        }
+        let next = meta
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| LodeError::Other("segment generation space exhausted".into()))?;
+        let seg = DiskSegment::open(dir, meta)?;
+        self.next_gen = self.next_gen.max(next);
+        self.segments.push(seg);
+        Ok(())
+    }
+
+    /// Return `true` when compaction is recommended because the segment count
+    /// reached [`DEFAULT_COMPACTION_THRESHOLD`] or tombstones are substantial
+    /// relative to indexed document entries.
+    pub fn should_compact(&self) -> bool {
+        if self.segments.len() >= DEFAULT_COMPACTION_THRESHOLD {
+            return true;
+        }
+        let tomb_count = self.tombstones.len() as usize;
+        if tomb_count == 0 {
+            return false;
+        }
+        let total_entries: usize = self
+            .segments
+            .iter()
+            .map(|s| s.meta().doc_count as usize)
+            .sum::<usize>()
+            .saturating_add(self.indexed_docs.len());
+        total_entries > 0 && tomb_count.saturating_mul(2) >= total_entries
+    }
+
+    fn write_tombstones_and_manifest(
+        dir: &Path,
+        tomb_gen: u64,
+        next_gen: u64,
+        tombstones: &RoaringBitmap,
+        segments: &[SegmentMeta],
+    ) -> Result<String> {
+        let tomb_name = format!("tombstones_{tomb_gen}.roar");
+        let mut tomb_bytes = Vec::new();
+        tombstones
+            .serialize_into(&mut tomb_bytes)
+            .map_err(|e| LodeError::Other(format!("failed to serialize tombstones: {e}")))?;
+        let tomb_hash = blake3::hash(&tomb_bytes).to_hex().to_string();
+        atomic_write_file(&dir.join(&tomb_name), |f| {
+            f.write_all(&tomb_bytes)?;
+            Ok(())
+        })?;
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            next_gen,
+            tombstones_gen: Some(tomb_gen),
+            tombstones_blake3: Some(tomb_hash),
+            segments: segments.to_vec(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| LodeError::Other(format!("failed to serialize manifest: {e}")))?;
+        atomic_write_file(&dir.join("manifest.json"), |f| {
+            f.write_all(&manifest_bytes)?;
+            Ok(())
+        })?;
+        Ok(tomb_name)
+    }
+
+    fn queue_and_cleanup_orphans(&mut self, dir: &Path, active_tomb_name: &str) {
+        let active_dirs: HashSet<PathBuf> = self
+            .segments
+            .iter()
+            .map(|s| segment_dir(dir, s.meta().generation))
+            .collect();
+        let active_tomb = dir.join(active_tomb_name);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let is_orphan_seg = ft.is_dir()
+                    && parse_gen_name(&name, "seg_", "").is_some()
+                    && !active_dirs.contains(&path);
+                let is_orphan_tomb = ft.is_file()
+                    && (parse_gen_name(&name, "tombstones_", ".roar").is_some()
+                        || name == "tombstones.roar")
+                    && path != active_tomb;
+                if (is_orphan_seg || is_orphan_tomb) && !self.deferred_cleanup.contains(&path) {
+                    self.deferred_cleanup.push(path);
+                }
+            }
+        }
+        try_cleanup_paths(&mut self.deferred_cleanup);
+    }
+
+    /// Compact all immutable segments and the live buffer into a single new
+    /// segment (or zero segments if all docs are tombstoned), physically
+    /// removing tombstoned [`DocId`]s and resetting tombstones.
+    ///
+    /// Returns `Ok(false)` when there is nothing to compact (empty index, or a
+    /// single segment with empty live buffer and zero tombstones).
+    pub fn compact(&mut self, dir: &Path) -> Result<bool> {
+        let live_empty = self.indexed_docs.is_empty() && self.postings.is_empty();
+        if self.segments.is_empty() && live_empty {
+            return Ok(false);
+        }
+        if self.segments.len() == 1 && live_empty && self.tombstones.is_empty() {
+            return Ok(false);
+        }
+
+        ensure_private_dir(dir)?;
+        let active_docs: Vec<u32> = self.active_docs().into_iter().map(|d| d.0).collect();
+
+        if active_docs.is_empty() {
+            let tomb_gen = self.next_gen;
+            let next_after = tomb_gen
+                .checked_add(1)
+                .ok_or_else(|| LodeError::Other("tombstone generation space exhausted".into()))?;
+            let empty_tombs = RoaringBitmap::new();
+            let tomb_name =
+                Self::write_tombstones_and_manifest(dir, tomb_gen, next_after, &empty_tombs, &[])?;
+
+            self.next_gen = next_after;
+            self.segments.clear();
+            self.postings.clear();
+            self.last_doc.clear();
+            self.indexed_docs.clear();
+            self.tombstones.clear();
+            self.queue_and_cleanup_orphans(dir, &tomb_name);
+            return Ok(true);
+        }
+
+        let new_seg_gen = self.next_gen;
+        let tomb_gen = new_seg_gen
+            .checked_add(1)
+            .ok_or_else(|| LodeError::Other("segment generation space exhausted".into()))?;
+        let next_after = tomb_gen
+            .checked_add(1)
+            .ok_or_else(|| LodeError::Other("tombstone generation space exhausted".into()))?;
+
+        // Stream k-way merge by trigram across all segments + sorted live postings.
+        let new_meta = {
+            let mut seg_cursors: Vec<usize> = vec![0; self.segments.len()];
+            let mut live_entries: Vec<(u32, &[u8])> = self
+                .postings
+                .iter()
+                .map(|(&tri, bytes)| (tri, bytes.as_slice()))
+                .collect();
+            live_entries.sort_unstable_by_key(|(tri, _)| *tri);
+            let mut live_iter = live_entries.into_iter();
+            let live_src_idx = self.segments.len();
+
+            let mut current_slices: Vec<Option<&[u8]>> = vec![None; self.segments.len() + 1];
+            let mut heap: BinaryHeap<Reverse<(u32, usize)>> =
+                BinaryHeap::with_capacity(self.segments.len() + 1);
+
+            for (src, seg) in self.segments.iter().enumerate() {
+                if let Some((tri, slice)) = seg.entry_at(0) {
+                    seg_cursors[src] = 1;
+                    current_slices[src] = Some(slice);
+                    heap.push(Reverse((tri, src)));
+                }
+            }
+            if let Some((tri, slice)) = live_iter.next() {
+                current_slices[live_src_idx] = Some(slice);
+                heap.push(Reverse((tri, live_src_idx)));
+            }
+
+            let mut writer = SegmentStreamWriter::new(dir, new_seg_gen, &active_docs)?;
+            let mut merged_ids: Vec<u32> = Vec::new();
+
+            while let Some(Reverse((tri, first_src))) = heap.pop() {
+                merged_ids.clear();
+
+                let mut src = first_src;
+                loop {
+                    if let Some(raw) = current_slices[src].take() {
+                        let ids = decode_postings(raw).ok_or_else(|| {
+                            LodeError::IndexCorrupt("corrupt posting list during compaction".into())
+                        })?;
+                        for id in ids {
+                            if !self.tombstones.contains(id) {
+                                merged_ids.push(id);
+                            }
+                        }
+                    }
+                    if src == live_src_idx {
+                        if let Some((next_tri, next_slice)) = live_iter.next() {
+                            current_slices[src] = Some(next_slice);
+                            heap.push(Reverse((next_tri, src)));
+                        }
+                    } else {
+                        let next_idx = seg_cursors[src];
+                        if let Some((next_tri, next_slice)) = self.segments[src].entry_at(next_idx)
+                        {
+                            seg_cursors[src] = next_idx + 1;
+                            current_slices[src] = Some(next_slice);
+                            heap.push(Reverse((next_tri, src)));
+                        }
+                    }
+
+                    match heap.peek() {
+                        Some(&Reverse((peek_tri, _))) if peek_tri == tri => {
+                            let Reverse((_, other_src)) = heap.pop().unwrap();
+                            src = other_src;
+                        }
+                        _ => break,
+                    }
+                }
+
+                if !merged_ids.is_empty() {
+                    merged_ids.sort_unstable();
+                    merged_ids.dedup();
+                    for &id in &merged_ids {
+                        writer.push_posting(tri, id)?;
+                    }
+                }
+            }
+
+            writer.finish()?
+        };
+
+        let new_seg_path = segment_dir(dir, new_seg_gen);
+        let new_seg = match DiskSegment::open(dir, &new_meta) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&new_seg_path);
+                return Err(e);
+            }
+        };
+
+        let empty_tombs = RoaringBitmap::new();
+        let tomb_name = match Self::write_tombstones_and_manifest(
+            dir,
+            tomb_gen,
+            next_after,
+            &empty_tombs,
+            std::slice::from_ref(new_seg.meta()),
+        ) {
+            Ok(name) => name,
+            Err(e) => {
+                drop(new_seg);
+                let _ = fs::remove_dir_all(&new_seg_path);
+                return Err(e);
+            }
+        };
+
+        self.next_gen = next_after;
+        self.segments = vec![new_seg];
+        self.postings.clear();
+        self.last_doc.clear();
+        self.indexed_docs.clear();
+        self.tombstones.clear();
+        self.queue_and_cleanup_orphans(dir, &tomb_name);
+
+        Ok(true)
     }
 
     /// Flush the live buffer to a new immutable segment (if non-empty), persist
@@ -280,63 +589,17 @@ impl ContentIndex {
         let next_after_tomb = tomb_gen
             .checked_add(1)
             .ok_or_else(|| LodeError::Other("tombstone generation space exhausted".into()))?;
-        let tomb_name = format!("tombstones_{tomb_gen}.roar");
-        let mut tomb_bytes = Vec::new();
-        self.tombstones
-            .serialize_into(&mut tomb_bytes)
-            .map_err(|e| LodeError::Other(format!("failed to serialize tombstones: {e}")))?;
-        let tomb_hash = blake3::hash(&tomb_bytes).to_hex().to_string();
-        atomic_write_file(&dir.join(&tomb_name), |f| {
-            f.write_all(&tomb_bytes)?;
-            Ok(())
-        })?;
+        let seg_metas: Vec<SegmentMeta> = self.segments.iter().map(|s| s.meta().clone()).collect();
+        let tomb_name = Self::write_tombstones_and_manifest(
+            dir,
+            tomb_gen,
+            next_after_tomb,
+            &self.tombstones,
+            &seg_metas,
+        )?;
         self.next_gen = next_after_tomb;
 
-        let manifest = Manifest {
-            version: MANIFEST_VERSION,
-            next_gen: self.next_gen,
-            tombstones_gen: Some(tomb_gen),
-            tombstones_blake3: Some(tomb_hash),
-            segments: self.segments.iter().map(|s| s.meta().clone()).collect(),
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| LodeError::Other(format!("failed to serialize manifest: {e}")))?;
-        atomic_write_file(&dir.join("manifest.json"), |f| {
-            f.write_all(&manifest_bytes)?;
-            Ok(())
-        })?;
-
-        // Queue any unreferenced `seg_<u64>` dirs and superseded `tombstones_<u64>.roar` files.
-        let active_dirs: HashSet<PathBuf> = self
-            .segments
-            .iter()
-            .map(|s| segment_dir(dir, s.meta().generation))
-            .collect();
-        let active_tomb = dir.join(&tomb_name);
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                let fname = entry.file_name();
-                let name = fname.to_string_lossy();
-                let is_orphan_seg = ft.is_dir()
-                    && parse_gen_name(&name, "seg_", "").is_some()
-                    && !active_dirs.contains(&path);
-                let is_orphan_tomb = ft.is_file()
-                    && (parse_gen_name(&name, "tombstones_", ".roar").is_some()
-                        || name == "tombstones.roar")
-                    && path != active_tomb;
-                if (is_orphan_seg || is_orphan_tomb) && !self.deferred_cleanup.contains(&path) {
-                    self.deferred_cleanup.push(path);
-                }
-            }
-        }
-        try_cleanup_paths(&mut self.deferred_cleanup);
+        self.queue_and_cleanup_orphans(dir, &tomb_name);
 
         Ok(flushed_new_seg)
     }
@@ -685,6 +948,7 @@ mod tests {
                 whole_word: true,
             }],
             excluded_terms: vec![],
+            ..Default::default()
         }
         .compile()
         .unwrap();
@@ -716,6 +980,7 @@ mod tests {
                 },
             ],
             excluded_terms: vec![],
+            ..Default::default()
         }
         .compile()
         .unwrap();
@@ -740,6 +1005,7 @@ mod tests {
                 whole_word: false,
             }],
             excluded_terms: vec!["NUM=42".into()],
+            ..Default::default()
         }
         .compile()
         .unwrap();
@@ -753,6 +1019,7 @@ mod tests {
                 whole_word: false,
             }],
             excluded_terms: vec![],
+            ..Default::default()
         }
         .compile()
         .unwrap();
@@ -766,6 +1033,7 @@ mod tests {
                 whole_word: false,
             }],
             excluded_terms: vec![],
+            ..Default::default()
         }
         .compile()
         .unwrap();
@@ -786,6 +1054,7 @@ mod tests {
                 whole_word: false,
             }],
             excluded_terms: vec![],
+            ..Default::default()
         }
         .compile();
         assert!(matches!(bad, Err(LodeError::InvalidRegex { .. })));
@@ -846,6 +1115,7 @@ mod tests {
                         whole_word: true,
                     }],
                     excluded_terms: vec![],
+                    ..Default::default()
                 },
             ),
             (
@@ -857,6 +1127,7 @@ mod tests {
                         whole_word: true,
                     }],
                     excluded_terms: vec![],
+                    ..Default::default()
                 },
             ),
             (
@@ -878,6 +1149,7 @@ mod tests {
                         },
                     ],
                     excluded_terms: vec!["forbidden".into()],
+                    ..Default::default()
                 },
             ),
             (
@@ -889,6 +1161,7 @@ mod tests {
                         whole_word: false,
                     }],
                     excluded_terms: vec![],
+                    ..Default::default()
                 },
             ),
             (
@@ -900,6 +1173,7 @@ mod tests {
                         whole_word: false,
                     }],
                     excluded_terms: vec![],
+                    ..Default::default()
                 },
             ),
             (
@@ -914,6 +1188,7 @@ mod tests {
                         whole_word: false,
                     }],
                     excluded_terms: vec![],
+                    ..Default::default()
                 },
             ),
         ];
@@ -1231,5 +1506,316 @@ mod tests {
         assert_eq!(reopened.segment_count(), 1);
         assert_eq!(reopened.active_docs(), vec![DocId(1), DocId(2)]);
         assert_eq!(reopened.unique_trigrams(), 0);
+    }
+
+    #[test]
+    fn external_segment_builder_forced_spills_exact_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = dir.path().join("external");
+        let ref_dir = dir.path().join("reference");
+        let work_dir = dir.path().join("work");
+
+        // 0-doc builder returns Ok(None) and cleans up spill dir.
+        let empty_builder = ExternalSegmentBuilder::new(&work_dir, 32 * 1024).unwrap();
+        assert_eq!(empty_builder.finish(&ext_dir, 0).unwrap(), None);
+        assert!(
+            std::fs::read_dir(&work_dir).unwrap().next().is_none(),
+            "spill directory must be cleaned up on drop"
+        );
+
+        let mut ext_idx = ContentIndex::new();
+        let mut ref_idx = ContentIndex::new();
+        let mut builder = ExternalSegmentBuilder::new(&work_dir, 32 * 1024).unwrap();
+
+        let words = [
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "epsilon",
+            "invoice",
+            "quarterly",
+            "summary",
+            "kernel",
+            "driver",
+            "café",
+            "résumé",
+            "🚀launch",
+            "storage",
+            "compact",
+            "trigram",
+        ];
+        for i in 0..300u32 {
+            // Mix non-monotonic order + duplicate doc_id updates + short docs (< 3 bytes).
+            let doc_id = DocId((i * 37) % 300);
+            let text = if i % 50 == 0 {
+                "hi".to_string()
+            } else {
+                let mut parts = Vec::with_capacity(24);
+                for j in 0..24u32 {
+                    let w =
+                        words[((i.wrapping_mul(13) + j.wrapping_mul(7)) as usize) % words.len()];
+                    parts.push(format!("{w}_{}_{j}", i % 97));
+                }
+                parts.join(" ")
+            };
+            builder.add_doc(doc_id, &text).unwrap();
+            ref_idx.index_text(doc_id, &text);
+        }
+        assert!(
+            builder.spill_count() >= 2,
+            "expected multiple spills with 32 KiB budget, got {}",
+            builder.spill_count()
+        );
+
+        let seg_gen = ext_idx.next_generation();
+        let meta = builder
+            .finish(&ext_dir, seg_gen)
+            .unwrap()
+            .expect("non-empty segment meta");
+        assert!(
+            std::fs::read_dir(&work_dir).unwrap().next().is_none(),
+            "spill directory must be cleaned up after finish"
+        );
+
+        ext_idx.ingest_segment(&ext_dir, &meta).unwrap();
+        // Duplicate generation must be rejected.
+        assert!(matches!(
+            ext_idx.ingest_segment(&ext_dir, &meta),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        assert!(!ext_idx.flush(&ext_dir).unwrap());
+        assert!(ref_idx.flush(&ref_dir).unwrap());
+
+        let reopened_ext = ContentIndex::open(&ext_dir).unwrap();
+        let reopened_ref = ContentIndex::open(&ref_dir).unwrap();
+
+        assert_eq!(reopened_ext.active_docs(), reopened_ref.active_docs());
+        assert_eq!(
+            reopened_ext.unique_trigrams(),
+            reopened_ref.unique_trigrams()
+        );
+
+        for q in [
+            "alpha",
+            "invoice",
+            "café",
+            "résumé",
+            "🚀launch",
+            "compact",
+            "missing_zz",
+        ] {
+            let plan = TrigramPlan::And(trigrams_for(q));
+            assert_eq!(
+                reopened_ext.candidates(&plan),
+                reopened_ref.candidates(&plan),
+                "candidate mismatch for query={q}"
+            );
+        }
+        let or_plan = TrigramPlan::Or(vec![
+            TrigramPlan::And(trigrams_for("kernel")),
+            TrigramPlan::And(trigrams_for("café")),
+        ]);
+        assert_eq!(
+            reopened_ext.candidates(&or_plan),
+            reopened_ref.candidates(&or_plan)
+        );
+    }
+
+    #[test]
+    fn compaction_merges_segments_removes_tombstones_and_cleans_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        assert!(!idx.should_compact());
+        assert!(!idx.compact(&seg_dir).unwrap());
+
+        let mut docs: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+        for seg_i in 0..5u32 {
+            for j in 0..10u32 {
+                let id = seg_i * 10 + j;
+                let text = format!("needle shared seg{seg_i} doc{id} café");
+                idx.index_text(DocId(id), &text);
+                docs.insert(id, text);
+            }
+            assert!(idx.flush(&seg_dir).unwrap());
+        }
+        assert_eq!(idx.segment_count(), 5);
+        assert!(idx.should_compact());
+
+        // Edits and deletions across multiple segments.
+        for del_id in [0u32, 5, 11, 22, 33, 44] {
+            idx.remove_doc(DocId(del_id));
+            docs.remove(&del_id);
+        }
+        // Replace doc 10 with doc 100.
+        idx.remove_doc(DocId(10));
+        docs.remove(&10);
+        idx.index_text(DocId(100), "needle replacement_token live_batch");
+        docs.insert(100, "needle replacement_token live_batch".into());
+
+        // Also keep a live unflushed doc (101) to ensure compaction merges live + disk.
+        idx.index_text(DocId(101), "needle live_only_doc");
+        docs.insert(101, "needle live_only_doc".into());
+
+        assert!(idx.compact(&seg_dir).unwrap());
+        assert_eq!(idx.segment_count(), 1);
+        assert!(!idx.should_compact());
+        assert!(idx.indexed_docs().is_empty());
+        assert!(!idx.is_tombstoned(DocId(0))); // tombstones physically removed and reset!
+
+        // Single clean segment -> compact() is a no-op.
+        assert!(!idx.compact(&seg_dir).unwrap());
+
+        // Old seg_* dirs are cleaned up; only one seg_* dir remains.
+        let seg_dirs: Vec<String> = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("seg_") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(seg_dirs.len(), 1, "expected 1 seg dir, got {seg_dirs:?}");
+
+        // Reopen and verify full search parity.
+        let mut reopened = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened.segment_count(), 1);
+        let expected_docs: Vec<DocId> = docs.keys().copied().map(DocId).collect();
+        assert_eq!(reopened.active_docs(), expected_docs);
+
+        for q in [
+            "needle",
+            "seg0",
+            "seg4",
+            "café",
+            "replacement_token",
+            "live_only_doc",
+            "doc11",
+            "doc33",
+        ] {
+            let plan = TrigramPlan::And(trigrams_for(q));
+            let expected: Vec<u32> = docs
+                .iter()
+                .filter(|(_, text)| text.to_lowercase().contains(q))
+                .map(|(&id, _)| id)
+                .collect();
+            assert_eq!(
+                reopened.candidates(&plan),
+                CandidateSet::Ids(expected),
+                "post-compact mismatch for {q}"
+            );
+        }
+
+        // Delete all remaining docs -> compact produces 0 segments cleanly.
+        let all: Vec<DocId> = reopened.active_docs();
+        reopened.remove_docs(&all);
+        assert!(reopened.should_compact());
+        assert!(reopened.compact(&seg_dir).unwrap());
+        assert_eq!(reopened.segment_count(), 0);
+        assert!(reopened.active_docs().is_empty());
+
+        let reopened_empty = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened_empty.segment_count(), 0);
+        assert!(reopened_empty.active_docs().is_empty());
+    }
+
+    #[test]
+    fn verify_term_groups_or_and_excluded_case_sensitive() {
+        let text = "alpha alpha alpha\nomega beta\nSECRET_TAG keep\n";
+
+        // OR groups: group 0 (alpha AND missing) fails, group 1 (omega AND beta) wins.
+        // Reserves one snippet per distinct term in the winning group!
+        let m = ContentMatcher {
+            terms: vec![],
+            term_groups: vec![
+                vec![
+                    ContentTerm::Literal {
+                        text: "alpha".into(),
+                        case_sensitive: false,
+                        whole_word: true,
+                    },
+                    ContentTerm::Literal {
+                        text: "missing".into(),
+                        case_sensitive: false,
+                        whole_word: true,
+                    },
+                ],
+                vec![
+                    ContentTerm::Literal {
+                        text: "omega".into(),
+                        case_sensitive: false,
+                        whole_word: true,
+                    },
+                    ContentTerm::Literal {
+                        text: "beta".into(),
+                        case_sensitive: false,
+                        whole_word: true,
+                    },
+                ],
+            ],
+            excluded_terms: vec![],
+            excluded_case_sensitive: false,
+        }
+        .compile()
+        .unwrap();
+
+        let hits = m.verify_text(text, 2);
+        assert_eq!(hits.len(), 2);
+        let matched: Vec<&str> = hits
+            .iter()
+            .map(|h| &h.snippet[h.match_start..h.match_end])
+            .collect();
+        assert_eq!(matched, vec!["omega", "beta"]);
+
+        // excluded_case_sensitive = false excludes "SECRET_TAG" when searching -secret_tag.
+        let excl_ci = ContentMatcher {
+            terms: vec![ContentTerm::Literal {
+                text: "keep".into(),
+                case_sensitive: false,
+                whole_word: true,
+            }],
+            excluded_terms: vec!["secret_tag".into()],
+            excluded_case_sensitive: false,
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert!(excl_ci.verify_text(text, 5).is_empty());
+
+        // excluded_case_sensitive = true allows "SECRET_TAG" when excluding lowercase "secret_tag".
+        let excl_cs_miss = ContentMatcher {
+            terms: vec![ContentTerm::Literal {
+                text: "keep".into(),
+                case_sensitive: false,
+                whole_word: true,
+            }],
+            excluded_terms: vec!["secret_tag".into()],
+            excluded_case_sensitive: true,
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(excl_cs_miss.verify_text(text, 5).len(), 1);
+
+        // excluded_case_sensitive = true rejects exact case "SECRET_TAG".
+        let excl_cs_hit = ContentMatcher {
+            terms: vec![ContentTerm::Literal {
+                text: "keep".into(),
+                case_sensitive: false,
+                whole_word: true,
+            }],
+            excluded_terms: vec!["SECRET_TAG".into()],
+            excluded_case_sensitive: true,
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert!(excl_cs_hit.verify_text(text, 5).is_empty());
     }
 }

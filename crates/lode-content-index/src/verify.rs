@@ -25,10 +25,17 @@ pub enum ContentTerm {
 }
 
 /// Uncompiled content matcher holding positive and excluded terms.
+///
+/// When `term_groups` is non-empty it is evaluated as an OR of AND groups:
+/// a document matches if no excluded term matches AND at least one group has
+/// all of its terms match. When `term_groups` is empty, `terms` is treated as
+/// a single AND group for backward compatibility.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentMatcher {
     pub terms: Vec<ContentTerm>,
+    pub term_groups: Vec<Vec<ContentTerm>>,
     pub excluded_terms: Vec<String>,
+    pub excluded_case_sensitive: bool,
 }
 
 enum CompiledTerm {
@@ -46,7 +53,7 @@ enum CompiledTerm {
 
 /// Pre-compiled content matcher safe to share across parallel worker threads.
 pub struct CompiledMatcher {
-    terms: Vec<CompiledTerm>,
+    groups: Vec<Vec<CompiledTerm>>,
     excluded: Vec<Regex>,
 }
 
@@ -107,65 +114,83 @@ impl CompiledTerm {
     }
 }
 
+fn compile_term(term: &ContentTerm) -> Result<CompiledTerm> {
+    match term {
+        ContentTerm::Literal {
+            text,
+            case_sensitive,
+            whole_word,
+        } => {
+            if text.is_empty() {
+                Ok(CompiledTerm::Empty)
+            } else if *case_sensitive {
+                Ok(CompiledTerm::LiteralCaseSensitive {
+                    finder: Box::new(memmem::Finder::new(text.as_bytes()).into_owned()),
+                    needle_len: text.len(),
+                    whole_word: *whole_word,
+                })
+            } else {
+                let escaped = regex::escape(text);
+                let regex = RegexBuilder::new(&escaped)
+                    .case_insensitive(true)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                    .nest_limit(REGEX_NEST_LIMIT)
+                    .build()
+                    .map_err(|e| LodeError::InvalidRegex {
+                        pattern: text.clone(),
+                        message: e.to_string(),
+                    })?;
+                Ok(CompiledTerm::Regex {
+                    regex,
+                    whole_word: *whole_word,
+                })
+            }
+        }
+        ContentTerm::Regex {
+            pattern,
+            case_sensitive,
+            whole_word,
+        } => {
+            let regex = RegexBuilder::new(pattern)
+                .case_insensitive(!*case_sensitive)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                .nest_limit(REGEX_NEST_LIMIT)
+                .build()
+                .map_err(|e| LodeError::InvalidRegex {
+                    pattern: pattern.clone(),
+                    message: e.to_string(),
+                })?;
+            Ok(CompiledTerm::Regex {
+                regex,
+                whole_word: *whole_word,
+            })
+        }
+    }
+}
+
 impl ContentMatcher {
     /// Pre-compile all positive and excluded terms once before scanning files.
     pub fn compile(&self) -> Result<CompiledMatcher> {
-        let mut terms = Vec::with_capacity(self.terms.len());
-        for term in &self.terms {
-            let compiled = match term {
-                ContentTerm::Literal {
-                    text,
-                    case_sensitive,
-                    whole_word,
-                } => {
-                    if text.is_empty() {
-                        CompiledTerm::Empty
-                    } else if *case_sensitive {
-                        CompiledTerm::LiteralCaseSensitive {
-                            finder: Box::new(memmem::Finder::new(text.as_bytes()).into_owned()),
-                            needle_len: text.len(),
-                            whole_word: *whole_word,
-                        }
-                    } else {
-                        let escaped = regex::escape(text);
-                        let regex = RegexBuilder::new(&escaped)
-                            .case_insensitive(true)
-                            .size_limit(REGEX_SIZE_LIMIT)
-                            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-                            .nest_limit(REGEX_NEST_LIMIT)
-                            .build()
-                            .map_err(|e| LodeError::InvalidRegex {
-                                pattern: text.clone(),
-                                message: e.to_string(),
-                            })?;
-                        CompiledTerm::Regex {
-                            regex,
-                            whole_word: *whole_word,
-                        }
-                    }
+        let mut groups = Vec::new();
+        if !self.term_groups.is_empty() {
+            for group in &self.term_groups {
+                if group.is_empty() {
+                    continue;
                 }
-                ContentTerm::Regex {
-                    pattern,
-                    case_sensitive,
-                    whole_word,
-                } => {
-                    let regex = RegexBuilder::new(pattern)
-                        .case_insensitive(!*case_sensitive)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-                        .nest_limit(REGEX_NEST_LIMIT)
-                        .build()
-                        .map_err(|e| LodeError::InvalidRegex {
-                            pattern: pattern.clone(),
-                            message: e.to_string(),
-                        })?;
-                    CompiledTerm::Regex {
-                        regex,
-                        whole_word: *whole_word,
-                    }
+                let mut compiled_group = Vec::with_capacity(group.len());
+                for term in group {
+                    compiled_group.push(compile_term(term)?);
                 }
-            };
-            terms.push(compiled);
+                groups.push(compiled_group);
+            }
+        } else if !self.terms.is_empty() {
+            let mut compiled_group = Vec::with_capacity(self.terms.len());
+            for term in &self.terms {
+                compiled_group.push(compile_term(term)?);
+            }
+            groups.push(compiled_group);
         }
 
         let mut excluded = Vec::new();
@@ -175,7 +200,7 @@ impl ContentMatcher {
             }
             let escaped = regex::escape(excl);
             let regex = RegexBuilder::new(&escaped)
-                .case_insensitive(true)
+                .case_insensitive(!self.excluded_case_sensitive)
                 .size_limit(REGEX_SIZE_LIMIT)
                 .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
                 .nest_limit(REGEX_NEST_LIMIT)
@@ -187,7 +212,7 @@ impl ContentMatcher {
             excluded.push(regex);
         }
 
-        Ok(CompiledMatcher { terms, excluded })
+        Ok(CompiledMatcher { groups, excluded })
     }
 }
 
@@ -299,43 +324,63 @@ fn build_snippet(
 }
 
 impl CompiledMatcher {
-    /// Verify `text` against all excluded and positive terms, returning up to
-    /// `max_matches` UTF-8-safe context snippets with 1-based line/column positions.
+    /// Verify `text` against all excluded and positive term groups, returning
+    /// up to `max_matches` UTF-8-safe context snippets with 1-based line/column
+    /// positions.
     pub fn verify_text(&self, text: &str, max_matches: usize) -> Vec<ContentMatch> {
         for excl in &self.excluded {
             if excl.is_match(text) {
                 return Vec::new();
             }
         }
-        if self.terms.is_empty() || max_matches == 0 {
+        if self.groups.is_empty() || max_matches == 0 {
             return Vec::new();
         }
 
         let per_term_cap = max_matches.max(1);
-        let mut per_term_spans: Vec<Vec<(usize, usize)>> = Vec::with_capacity(self.terms.len());
-        for term in &self.terms {
-            let mut local = Vec::new();
-            if !term.collect_matches(text, per_term_cap, &mut local) {
-                return Vec::new();
+        let mut matched_groups: Vec<Vec<Vec<(usize, usize)>>> = Vec::new();
+        for group in &self.groups {
+            let mut per_term_spans: Vec<Vec<(usize, usize)>> = Vec::with_capacity(group.len());
+            let mut all_matched = true;
+            for term in group {
+                let mut local = Vec::new();
+                if !term.collect_matches(text, per_term_cap, &mut local) {
+                    all_matched = false;
+                    break;
+                }
+                per_term_spans.push(local);
             }
-            per_term_spans.push(local);
+            if all_matched {
+                matched_groups.push(per_term_spans);
+            }
         }
 
-        // Reserve one span per distinct positive term first so later terms
-        // are not crowded out by frequent earlier terms in multi-term queries.
+        if matched_groups.is_empty() {
+            return Vec::new();
+        }
+
+        // Reserve one span per distinct matched term in the winning group first
+        // (and then from any other matching groups) so later terms are not
+        // crowded out by frequent earlier terms.
         let mut chosen: Vec<(usize, usize)> = Vec::with_capacity(max_matches);
-        for local in &per_term_spans {
+        for per_term_spans in &matched_groups {
+            for local in per_term_spans {
+                if chosen.len() >= max_matches {
+                    break;
+                }
+                if let Some(&first) = local.first()
+                    && !chosen.contains(&first)
+                {
+                    chosen.push(first);
+                }
+            }
             if chosen.len() >= max_matches {
                 break;
             }
-            if let Some(&first) = local.first()
-                && !chosen.contains(&first)
-            {
-                chosen.push(first);
-            }
         }
         if chosen.len() < max_matches {
-            let mut rest: Vec<(usize, usize)> = per_term_spans.into_iter().flatten().collect();
+            let mut rest: Vec<(usize, usize)> =
+                matched_groups.into_iter().flatten().flatten().collect();
             rest.sort_unstable();
             rest.dedup();
             for span in rest {

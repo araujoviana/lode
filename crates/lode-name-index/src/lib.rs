@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use lode_core::text::{
     REGEX_DFA_SIZE_LIMIT, REGEX_NEST_LIMIT, REGEX_SIZE_LIMIT, has_whole_word_boundary,
 };
-use lode_core::varint::{decode_postings, intersect_sorted_with_encoded, write_varint};
+use lode_core::varint::{
+    decode_postings, intersect_sorted_with_encoded, union_sorted, write_varint,
+};
 use lode_core::{
-    DocId, FileMeta, LodeError, NameHit, Result, SourceId, SourceKind, VolumeRecord,
-    pack_trigram_lower,
+    DateFilter, DocId, FileMeta, LodeError, NameHit, Result, SizeFilter, SourceId, SourceKind,
+    VolumeRecord, pack_trigram_lower,
 };
 use memchr::memmem;
 use rayon::prelude::*;
@@ -63,13 +65,22 @@ pub enum NameTerm {
 }
 
 /// Filename/path search query over [`NameIndex`].
+///
+/// When `term_groups` is non-empty it is evaluated as an OR of AND groups:
+/// a record matches if at least one group has all of its terms match. When
+/// `term_groups` is empty, `terms` is treated as a single AND group for
+/// backward compatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameQuery {
     pub terms: Vec<NameTerm>,
+    pub term_groups: Vec<Vec<NameTerm>>,
     pub excluded_terms: Vec<String>,
+    pub excluded_case_sensitive: bool,
     pub extensions: Vec<String>,
     pub path_filters: Vec<String>,
     pub source_filters: Vec<SourceKind>,
+    pub size_filters: Vec<SizeFilter>,
+    pub date_filters: Vec<DateFilter>,
     pub limit: usize,
 }
 
@@ -77,10 +88,14 @@ impl Default for NameQuery {
     fn default() -> Self {
         Self {
             terms: Vec::new(),
+            term_groups: Vec::new(),
             excluded_terms: Vec::new(),
+            excluded_case_sensitive: false,
             extensions: Vec::new(),
             path_filters: Vec::new(),
             source_filters: Vec::new(),
+            size_filters: Vec::new(),
+            date_filters: Vec::new(),
             limit: 200,
         }
     }
@@ -697,53 +712,68 @@ impl NameIndex {
     /// Execute a filename/path query, returning `(total_matches, top_hits)`.
     pub fn search(&self, req: &NameQuery) -> Result<(usize, Vec<NameHit>)> {
         // Compile terms first so invalid regexes always return Err even when the index is empty.
-        let mut compiled_terms = Vec::with_capacity(req.terms.len());
-        let mut query_tris = Vec::new();
+        let effective_groups: Vec<&[NameTerm]> = if !req.term_groups.is_empty() {
+            req.term_groups.iter().map(Vec::as_slice).collect()
+        } else if !req.terms.is_empty() {
+            vec![req.terms.as_slice()]
+        } else {
+            Vec::new()
+        };
 
-        for term in &req.terms {
-            match term {
-                NameTerm::Literal {
-                    text,
-                    case_sensitive,
-                    whole_word,
-                } => {
-                    let needle = if *case_sensitive {
-                        text.clone()
-                    } else {
-                        text.to_lowercase()
-                    };
-                    if needle.len() >= 3 {
-                        extract_trigrams(needle.as_bytes(), &mut query_tris);
+        let mut compiled_groups: Vec<(Vec<CompiledNameTerm>, Vec<u32>)> =
+            Vec::with_capacity(effective_groups.len());
+
+        for group in &effective_groups {
+            let mut compiled_terms = Vec::with_capacity(group.len());
+            let mut group_tris = Vec::new();
+            for term in *group {
+                match term {
+                    NameTerm::Literal {
+                        text,
+                        case_sensitive,
+                        whole_word,
+                    } => {
+                        let needle = if *case_sensitive {
+                            text.clone()
+                        } else {
+                            text.to_lowercase()
+                        };
+                        if needle.len() >= 3 {
+                            extract_trigrams(needle.as_bytes(), &mut group_tris);
+                        }
+                        let finder = Box::new(memmem::Finder::new(needle.as_bytes()).into_owned());
+                        compiled_terms.push(CompiledNameTerm::Literal {
+                            needle,
+                            finder,
+                            case_sensitive: *case_sensitive,
+                            whole_word: *whole_word,
+                        });
                     }
-                    let finder = Box::new(memmem::Finder::new(needle.as_bytes()).into_owned());
-                    compiled_terms.push(CompiledNameTerm::Literal {
-                        needle,
-                        finder,
-                        case_sensitive: *case_sensitive,
-                        whole_word: *whole_word,
-                    });
-                }
-                NameTerm::Regex {
-                    pattern,
-                    case_sensitive,
-                    whole_word,
-                } => {
-                    let regex = RegexBuilder::new(pattern)
-                        .case_insensitive(!*case_sensitive)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-                        .nest_limit(REGEX_NEST_LIMIT)
-                        .build()
-                        .map_err(|e| LodeError::InvalidRegex {
-                            pattern: pattern.clone(),
-                            message: e.to_string(),
-                        })?;
-                    compiled_terms.push(CompiledNameTerm::Regex {
-                        regex,
-                        whole_word: *whole_word,
-                    });
+                    NameTerm::Regex {
+                        pattern,
+                        case_sensitive,
+                        whole_word,
+                    } => {
+                        let regex = RegexBuilder::new(pattern)
+                            .case_insensitive(!*case_sensitive)
+                            .size_limit(REGEX_SIZE_LIMIT)
+                            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                            .nest_limit(REGEX_NEST_LIMIT)
+                            .build()
+                            .map_err(|e| LodeError::InvalidRegex {
+                                pattern: pattern.clone(),
+                                message: e.to_string(),
+                            })?;
+                        compiled_terms.push(CompiledNameTerm::Regex {
+                            regex,
+                            whole_word: *whole_word,
+                        });
+                    }
                 }
             }
+            group_tris.sort_unstable();
+            group_tris.dedup();
+            compiled_groups.push((compiled_terms, group_tris));
         }
 
         if self.is_empty() {
@@ -755,47 +785,76 @@ impl NameIndex {
             .iter()
             .map(|e| e.trim_start_matches('.').to_lowercase())
             .collect();
-        let excluded_lower: Vec<(String, memmem::Finder<'static>)> = req
+        let excluded_finders: Vec<(String, memmem::Finder<'static>)> = req
             .excluded_terms
             .iter()
             .filter(|t| !t.is_empty())
             .map(|t| {
-                let low = t.to_lowercase();
-                let finder = memmem::Finder::new(low.as_bytes()).into_owned();
-                (low, finder)
+                let needle = if req.excluded_case_sensitive {
+                    t.clone()
+                } else {
+                    t.to_lowercase()
+                };
+                let finder = memmem::Finder::new(needle.as_bytes()).into_owned();
+                (needle, finder)
             })
             .collect();
         let path_filters_lower: Vec<String> =
             req.path_filters.iter().map(|p| p.to_lowercase()).collect();
 
-        // Pre-narrow via filename trigram index when any Literal term has >= 3 bytes.
-        let candidates: Option<Vec<u32>> = if !query_tris.is_empty() {
-            query_tris.sort_unstable();
-            query_tris.dedup();
-
-            let mut lists = Vec::with_capacity(query_tris.len());
-            for tri in query_tris {
-                let Some(bytes) = self.postings.get(&tri) else {
-                    return Ok((0, Vec::new()));
-                };
-                lists.push(bytes.as_slice());
-            }
-            lists.sort_unstable_by_key(|b| b.len());
-
-            let mut acc = decode_postings(lists[0])
-                .ok_or_else(|| LodeError::IndexCorrupt("corrupt name trigram postings".into()))?;
-            for bytes in &lists[1..] {
-                if acc.is_empty() {
-                    break;
-                }
-                acc = intersect_sorted_with_encoded(&acc, bytes).ok_or_else(|| {
-                    LodeError::IndexCorrupt("corrupt name trigram postings".into())
-                })?;
-            }
-            if acc.is_empty() {
+        // Pre-narrow via filename trigram index when EVERY OR group has at
+        // least one trigram-narrowable literal term; fall back to parallel
+        // rayon scan if any group lacks a trigram.
+        let non_empty_groups: Vec<&(Vec<CompiledNameTerm>, Vec<u32>)> = compiled_groups
+            .iter()
+            .filter(|(terms, _)| !terms.is_empty())
+            .collect();
+        let candidates: Option<Vec<u32>> = if !compiled_groups.is_empty() {
+            if non_empty_groups.is_empty() {
                 return Ok((0, Vec::new()));
             }
-            Some(acc)
+            if non_empty_groups.iter().all(|(_, tris)| !tris.is_empty()) {
+                let mut acc_union: Vec<u32> = Vec::new();
+                for (_, tris) in &non_empty_groups {
+                    let mut lists = Vec::with_capacity(tris.len());
+                    let mut missing_tri = false;
+                    for &tri in tris {
+                        let Some(bytes) = self.postings.get(&tri) else {
+                            missing_tri = true;
+                            break;
+                        };
+                        lists.push(bytes.as_slice());
+                    }
+                    if missing_tri {
+                        continue;
+                    }
+                    lists.sort_unstable_by_key(|b| b.len());
+
+                    let mut group_ids = decode_postings(lists[0]).ok_or_else(|| {
+                        LodeError::IndexCorrupt("corrupt name trigram postings".into())
+                    })?;
+                    for bytes in &lists[1..] {
+                        if group_ids.is_empty() {
+                            break;
+                        }
+                        group_ids =
+                            intersect_sorted_with_encoded(&group_ids, bytes).ok_or_else(|| {
+                                LodeError::IndexCorrupt("corrupt name trigram postings".into())
+                            })?;
+                    }
+                    if acc_union.is_empty() {
+                        acc_union = group_ids;
+                    } else if !group_ids.is_empty() {
+                        acc_union = union_sorted(&acc_union, &group_ids);
+                    }
+                }
+                if acc_union.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+                Some(acc_union)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -819,28 +878,61 @@ impl NameIndex {
                 return None;
             }
 
+            if !req.size_filters.is_empty() {
+                let sz = self.size[idx];
+                if !req.size_filters.iter().all(|f| f.matches(sz)) {
+                    return None;
+                }
+            }
+
+            if !req.date_filters.is_empty() {
+                let mt = self.mtime_ms[idx];
+                if !req.date_filters.iter().all(|f| f.matches(mt)) {
+                    return None;
+                }
+            }
+
             let name_lower = self.name_lower(doc_id);
-            if !excluded_lower.is_empty() {
-                let lower_bytes = name_lower.as_bytes();
-                for (_, finder) in &excluded_lower {
-                    if finder.find(lower_bytes).is_some() {
+            let name_orig = self.name_orig(doc_id);
+            if !excluded_finders.is_empty() {
+                let excl_hay = if req.excluded_case_sensitive {
+                    name_orig.as_bytes()
+                } else {
+                    name_lower.as_bytes()
+                };
+                for (_, finder) in &excluded_finders {
+                    if finder.find(excl_hay).is_some() {
                         return None;
                     }
                 }
             }
 
-            let name_orig = self.name_orig(doc_id);
-            let mut base_score = if compiled_terms.is_empty() {
+            let base_score = if compiled_groups.is_empty() {
                 SCORE_SUBSTRING
             } else {
-                0u32
-            };
-            for term in &compiled_terms {
-                let s = term.match_score(name_orig, name_lower)?;
-                if s > base_score {
-                    base_score = s;
+                let mut best_group: Option<u32> = None;
+                for (terms, _) in &non_empty_groups {
+                    let mut group_score = 0u32;
+                    let mut all_ok = true;
+                    for term in terms {
+                        match term.match_score(name_orig, name_lower) {
+                            Some(s) => {
+                                if s > group_score {
+                                    group_score = s;
+                                }
+                            }
+                            None => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        best_group = Some(best_group.map_or(group_score, |b| b.max(group_score)));
+                    }
                 }
-            }
+                best_group?
+            };
 
             let path = self.full_path(doc_id);
             let path_str = path.to_string_lossy();
@@ -1934,5 +2026,181 @@ mod tests {
             })
             .unwrap();
         assert_eq!(t2, 2);
+    }
+
+    #[test]
+    fn size_and_date_filters_and_excluded_case_sensitive() {
+        let mut idx = NameIndex::new();
+        idx.insert_record(&make_record(
+            "/d/small_old.txt",
+            None,
+            "small_old.txt",
+            100,
+            1_000,
+            false,
+            SourceKind::Folder,
+        ));
+        idx.insert_record(&make_record(
+            "/d/mid_recent.txt",
+            None,
+            "mid_recent.txt",
+            5_000,
+            5_000,
+            false,
+            SourceKind::Folder,
+        ));
+        idx.insert_record(&make_record(
+            "/d/LARGE_TMP.txt",
+            None,
+            "LARGE_TMP.txt",
+            50_000,
+            9_000,
+            false,
+            SourceKind::Folder,
+        ));
+
+        // SizeFilter combinations
+        let (t, hits) = idx
+            .search(&NameQuery {
+                size_filters: vec![SizeFilter::Gt(100), SizeFilter::Lt(50_000)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 1);
+        assert_eq!(hits[0].name, "mid_recent.txt");
+
+        let (t, hits) = idx
+            .search(&NameQuery {
+                size_filters: vec![SizeFilter::Range(100, 5_000)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 2);
+        assert!(hits.iter().all(|h| h.size <= 5_000));
+
+        // DateFilter combinations
+        let (t, hits) = idx
+            .search(&NameQuery {
+                date_filters: vec![DateFilter::After(5_000)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 2);
+        assert!(hits.iter().all(|h| h.mtime_ms >= 5_000));
+
+        let (t, hits) = idx
+            .search(&NameQuery {
+                date_filters: vec![DateFilter::Range(2_000, 6_000)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 1);
+        assert_eq!(hits[0].name, "mid_recent.txt");
+
+        // excluded_case_sensitive = false excludes "LARGE_TMP.txt" for "tmp"
+        let (t, _) = idx
+            .search(&NameQuery {
+                excluded_terms: vec!["tmp".into()],
+                excluded_case_sensitive: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 2);
+
+        // excluded_case_sensitive = true keeps "LARGE_TMP.txt" for lowercase "tmp"
+        let (t, _) = idx
+            .search(&NameQuery {
+                excluded_terms: vec!["tmp".into()],
+                excluded_case_sensitive: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 3);
+
+        // excluded_case_sensitive = true excludes "LARGE_TMP.txt" for exact "TMP"
+        let (t, hits) = idx
+            .search(&NameQuery {
+                excluded_terms: vec!["TMP".into()],
+                excluded_case_sensitive: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t, 2);
+        assert!(hits.iter().all(|h| h.name != "LARGE_TMP.txt"));
+    }
+
+    #[test]
+    fn or_term_groups_trigram_narrowed_and_fallback_scan() {
+        let mut idx = NameIndex::new();
+        for (p, n) in [
+            ("/d/alpha_one.rs", "alpha_one.rs"),
+            ("/d/beta_two.rs", "beta_two.rs"),
+            ("/d/gamma_three.rs", "gamma_three.rs"),
+            ("/d/ab.rs", "ab.rs"),
+            ("/d/missing_beta.txt", "missing_beta.txt"),
+        ] {
+            idx.insert_record(&make_record(
+                p,
+                None,
+                n,
+                100,
+                100,
+                false,
+                SourceKind::Folder,
+            ));
+        }
+
+        // All groups have >=3 byte literal -> trigram union narrowing
+        let (total, hits) = idx
+            .search(&NameQuery {
+                term_groups: vec![
+                    vec![NameTerm::Literal {
+                        text: "alpha".into(),
+                        case_sensitive: false,
+                        whole_word: false,
+                    }],
+                    vec![
+                        NameTerm::Literal {
+                            text: "beta".into(),
+                            case_sensitive: false,
+                            whole_word: false,
+                        },
+                        NameTerm::Literal {
+                            text: "two".into(),
+                            case_sensitive: false,
+                            whole_word: false,
+                        },
+                    ],
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        let mut names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["alpha_one.rs", "beta_two.rs"]);
+
+        // One group has a short term (<3 bytes) -> falls back to parallel rayon scan
+        let (total, hits) = idx
+            .search(&NameQuery {
+                term_groups: vec![
+                    vec![NameTerm::Literal {
+                        text: "gamma".into(),
+                        case_sensitive: false,
+                        whole_word: false,
+                    }],
+                    vec![NameTerm::Literal {
+                        text: "ab".into(),
+                        case_sensitive: false,
+                        whole_word: false,
+                    }],
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        let mut names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["ab.rs", "gamma_three.rs"]);
     }
 }
