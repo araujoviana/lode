@@ -1,0 +1,19 @@
+[package]
+name = "lode-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Search and indexing coordinator for Lode"
+
+[dependencies]
+lode-core = { workspace = true }
+lode-query = { workspace = true }
+lode-name-index = { workspace = true }
+lode-content-index = { workspace = true }
+lode-fallback = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

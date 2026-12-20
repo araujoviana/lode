@@ -1,0 +1,12 @@
+[package]
+name = "lode-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Plain-text-first query parser and regex HIR-to-trigram planner for Lode"
+
+[dependencies]
+lode-core = { workspace = true }
+regex-syntax = { workspace = true }
+serde = { workspace = true }

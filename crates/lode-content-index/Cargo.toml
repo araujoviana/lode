@@ -1,0 +1,13 @@
+[package]
+name = "lode-content-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Delta-varint trigram content index and match verifier for Lode"
+
+[dependencies]
+lode-core = { workspace = true }
+memchr = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }

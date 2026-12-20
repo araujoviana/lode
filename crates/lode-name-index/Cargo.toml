@@ -1,0 +1,13 @@
+[package]
+name = "lode-name-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Compact flat-arena filename index with trigram filtering and parallel short-query scan"
+
+[dependencies]
+lode-core = { workspace = true }
+memchr = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }

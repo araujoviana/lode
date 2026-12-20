@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lode-core",
+    "crates/lode-query",
+    "crates/lode-name-index",
+    "crates/lode-content-index",
+    "crates/lode-fallback",
+    "crates/lode-engine",
+    "crates/lode-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/tideman/lode"
+authors = ["Lode Contributors"]
+
+[workspace.dependencies]
+lode-core = { path = "crates/lode-core" }
+lode-query = { path = "crates/lode-query" }
+lode-name-index = { path = "crates/lode-name-index" }
+lode-content-index = { path = "crates/lode-content-index" }
+lode-fallback = { path = "crates/lode-fallback" }
+lode-engine = { path = "crates/lode-engine" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+memchr = "2"
+regex = "1"
+regex-syntax = "0.8"
+rayon = "1"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"

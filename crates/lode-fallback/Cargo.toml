@@ -1,0 +1,13 @@
+[package]
+name = "lode-fallback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable folder walker and binary-file detector for Lode"
+
+[dependencies]
+lode-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
