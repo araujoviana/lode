@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use lode_core::{LodeError, MatchLocation};
-use lode_engine::{Engine, EngineConfig, SearchOptions};
+use lode_engine::{Engine, EngineConfig, SearchOptions, SubprocessParserSandbox};
 use lode_fallback::{ExcludeScope, ExclusionRules};
 
 #[derive(Debug, Parser)]
@@ -101,6 +101,18 @@ fn format_location(loc: &MatchLocation) -> String {
     }
 }
 
+fn attach_worker_sandbox(engine: Engine) -> Engine {
+    match SubprocessParserSandbox::discover_sibling_worker() {
+        Some(worker) => engine.with_worker_binary(worker),
+        None => {
+            eprintln!(
+                "warning: lode-parser-worker not found next to lode; structured documents will be parsed in-process"
+            );
+            engine
+        }
+    }
+}
+
 fn load_engine(
     root: Option<PathBuf>,
     index_dir: Option<PathBuf>,
@@ -120,6 +132,7 @@ fn load_engine(
         exclusions: rules,
         ..EngineConfig::default()
     })?;
+    engine = attach_worker_sandbox(engine);
     if let Some(r) = root {
         engine.index_folder(&r)?;
     }
@@ -143,6 +156,7 @@ fn run(cli: Cli) -> lode_core::Result<()> {
                 exclusions: rules,
                 ..EngineConfig::default()
             })?;
+            engine = attach_worker_sandbox(engine);
             let summary = engine.index_folder(&root)?;
             engine.save()?;
             if json {

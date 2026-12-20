@@ -14,6 +14,7 @@ libfuzzer-sys = "0.4"
 lode-content-index = { path = "../crates/lode-content-index" }
 lode-core = { path = "../crates/lode-core" }
 lode-extractors = { path = "../crates/lode-extractors" }
+lode-ipc = { path = "../crates/lode-ipc" }
 lode-name-index = { path = "../crates/lode-name-index" }
 lode-query = { path = "../crates/lode-query" }
 tempfile = "3"
@@ -36,4 +37,29 @@ doc = false
 [[bin]]
 name = "fuzz_text_extractor"
 path = "fuzz_targets/fuzz_text_extractor.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ipc"
+path = "fuzz_targets/fuzz_ipc.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_docx"
+path = "fuzz_targets/fuzz_docx.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_xlsx"
+path = "fuzz_targets/fuzz_xlsx.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pptx"
+path = "fuzz_targets/fuzz_pptx.rs"
 doc = false

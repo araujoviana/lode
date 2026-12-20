@@ -7,7 +7,6 @@ license.workspace = true
 description = "Extensible document and multi-encoding text extractors for Lode"
 
 [dependencies]
-calamine = { workspace = true }
 encoding_rs = { workspace = true }
 lode-core = { workspace = true }
 lopdf = { workspace = true }

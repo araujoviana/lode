@@ -3,6 +3,7 @@
 //! The multiply-xorshift [`TrigramHasher`] is adapted from `microsoft/tgrep`
 //! (MIT License, copyright Microsoft Corporation / Shengyu Fu).
 
+pub mod cache;
 pub mod external;
 pub mod segment;
 pub mod verify;
@@ -35,6 +36,10 @@ const MAX_TOMBSTONES_BYTES: u64 = 128 * 1024 * 1024;
 /// recommends compaction.
 pub const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
 
+pub use cache::{
+    CACHE_MAGIC, CACHE_VERSION, DEFAULT_MAX_CACHE_FILE_BYTES, DEFAULT_MAX_DECOMPRESSED_DOC_BYTES,
+    TextCache,
+};
 pub use external::{DEFAULT_MEMORY_BUDGET_BYTES, ExternalSegmentBuilder};
 pub use segment::SegmentMeta;
 pub use verify::{CompiledMatcher, ContentMatcher, ContentTerm};

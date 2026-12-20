@@ -3,9 +3,20 @@ use std::sync::Arc;
 
 use lode_core::{ExtractedDocument, ParserLimits, SkipReason};
 
+pub mod docx;
+pub mod pdf;
 pub mod plain_text;
+pub mod pptx;
+pub mod xlsx;
+pub mod zip_guard;
 
+pub use docx::DocxExtractor;
+pub use pdf::PdfExtractor;
 pub use plain_text::PlainTextExtractor;
+pub use pptx::PptxExtractor;
+pub use xlsx::XlsxExtractor;
+
+const LEGACY_OFFICE_EXTENSIONS: &[&str] = &["doc", "xls", "ppt"];
 
 /// Extensible contract for extracting searchable text from a file format.
 pub trait DocumentExtractor: Send + Sync {
@@ -16,6 +27,37 @@ pub trait DocumentExtractor: Send + Sync {
         input: &[u8],
         limits: &ParserLimits,
     ) -> std::result::Result<ExtractedDocument, SkipReason>;
+}
+
+/// Explicitly rejects legacy binary Office formats (`.doc`, `.xls`, `.ppt`)
+/// with [`SkipReason::UnsupportedFormat`].
+pub struct LegacyOfficeExtractor;
+
+impl DocumentExtractor for LegacyOfficeExtractor {
+    fn id(&self) -> &'static str {
+        "legacy-office"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        LEGACY_OFFICE_EXTENSIONS
+    }
+
+    fn extract(
+        &self,
+        _input: &[u8],
+        _limits: &ParserLimits,
+    ) -> std::result::Result<ExtractedDocument, SkipReason> {
+        Err(SkipReason::UnsupportedFormat)
+    }
+}
+
+/// Returns `true` for structured document extensions handled by dedicated
+/// extractors (PDF, OOXML, and legacy Office formats).
+pub fn is_structured_doc_ext(ext: &str) -> bool {
+    matches!(
+        normalize_ext(ext).as_str(),
+        "pdf" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt"
+    )
 }
 
 /// Maps normalized lowercase file extensions (without leading dot) to extractors.
@@ -39,6 +81,11 @@ impl ExtractorRegistry {
     pub fn with_defaults() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(PlainTextExtractor));
+        registry.register(Arc::new(PdfExtractor));
+        registry.register(Arc::new(DocxExtractor));
+        registry.register(Arc::new(XlsxExtractor));
+        registry.register(Arc::new(PptxExtractor));
+        registry.register(Arc::new(LegacyOfficeExtractor));
         registry
     }
 

@@ -3,7 +3,7 @@
 use lode_core::text::{
     REGEX_DFA_SIZE_LIMIT, REGEX_NEST_LIMIT, REGEX_SIZE_LIMIT, has_whole_word_boundary,
 };
-use lode_core::{ContentMatch, LodeError, MatchLocation, Result};
+use lode_core::{ContentMatch, ExtractedDocument, LodeError, MatchLocation, Result};
 use memchr::{memchr, memchr_iter, memmem, memrchr};
 use regex::{Regex, RegexBuilder};
 
@@ -324,10 +324,7 @@ fn build_snippet(
 }
 
 impl CompiledMatcher {
-    /// Verify `text` against all excluded and positive term groups, returning
-    /// up to `max_matches` UTF-8-safe context snippets with 1-based line/column
-    /// positions.
-    pub fn verify_text(&self, text: &str, max_matches: usize) -> Vec<ContentMatch> {
+    fn collect_chosen_spans(&self, text: &str, max_matches: usize) -> Vec<(usize, usize)> {
         for excl in &self.excluded {
             if excl.is_match(text) {
                 return Vec::new();
@@ -393,7 +390,17 @@ impl CompiledMatcher {
             }
         }
         chosen.sort_unstable();
-        let spans = chosen;
+        chosen
+    }
+
+    /// Verify `text` against all excluded and positive term groups, returning
+    /// up to `max_matches` UTF-8-safe context snippets with 1-based line/column
+    /// positions.
+    pub fn verify_text(&self, text: &str, max_matches: usize) -> Vec<ContentMatch> {
+        let spans = self.collect_chosen_spans(text, max_matches);
+        if spans.is_empty() {
+            return Vec::new();
+        }
 
         let bytes = text.as_bytes();
         let mut results = Vec::with_capacity(spans.len());
@@ -426,5 +433,208 @@ impl CompiledMatcher {
         }
 
         results
+    }
+
+    /// Verify an [`ExtractedDocument`] against all excluded and positive term
+    /// groups, resolving each match's [`MatchLocation`] from `doc.spans` when
+    /// present or falling back to 1-based line/column positions otherwise.
+    pub fn verify_document(
+        &self,
+        doc: &ExtractedDocument,
+        max_matches: usize,
+    ) -> Vec<ContentMatch> {
+        if doc.spans.is_empty() {
+            return self.verify_text(&doc.text, max_matches);
+        }
+
+        let spans = self.collect_chosen_spans(&doc.text, max_matches);
+        if spans.is_empty() {
+            return Vec::new();
+        }
+
+        let bytes = doc.text.as_bytes();
+        let mut results = Vec::with_capacity(spans.len());
+        for (m_start, m_end) in spans {
+            let line_start = memrchr(b'\n', &bytes[..m_start]).map_or(0, |idx| idx + 1);
+            let (snippet, match_start, match_end) =
+                build_snippet(&doc.text, m_start, m_end, line_start);
+            let span_idx = doc
+                .spans
+                .partition_point(|s| s.byte_offset <= m_start)
+                .saturating_sub(1);
+            let location = doc.spans[span_idx].location.clone();
+            results.push(ContentMatch {
+                location,
+                snippet,
+                match_start,
+                match_end,
+            });
+        }
+
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lode_core::ExtractedSpan;
+
+    fn literal_matcher(text: &str) -> CompiledMatcher {
+        ContentMatcher {
+            terms: vec![ContentTerm::Literal {
+                text: text.into(),
+                case_sensitive: false,
+                whole_word: false,
+            }],
+            ..Default::default()
+        }
+        .compile()
+        .unwrap()
+    }
+
+    #[test]
+    fn verify_document_empty_spans_delegates_to_verify_text() {
+        let matcher = literal_matcher("needle");
+        let doc = ExtractedDocument {
+            text: "first line\nsecond needle here\n".into(),
+            spans: Vec::new(),
+        };
+        assert_eq!(
+            matcher.verify_document(&doc, 10),
+            matcher.verify_text(&doc.text, 10)
+        );
+    }
+
+    #[test]
+    fn verify_document_resolves_pdf_xlsx_pptx_docx_spans_and_boundaries() {
+        // PDF multi-page, including match starting exactly at page 2 boundary
+        let p1 = "intro page one\nsecond line with target\n";
+        let p2 = "target right at boundary\nand more";
+        let pdf_doc = ExtractedDocument {
+            text: format!("{p1}{p2}"),
+            spans: vec![
+                ExtractedSpan {
+                    byte_offset: 0,
+                    location: MatchLocation::PdfPage { page: 1 },
+                },
+                ExtractedSpan {
+                    byte_offset: p1.len(),
+                    location: MatchLocation::PdfPage { page: 2 },
+                },
+            ],
+        };
+        let matcher = literal_matcher("target");
+        let hits = matcher.verify_document(&pdf_doc, 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].location, MatchLocation::PdfPage { page: 1 });
+        assert_eq!(
+            &hits[0].snippet[hits[0].match_start..hits[0].match_end],
+            "target"
+        );
+        assert_eq!(hits[1].location, MatchLocation::PdfPage { page: 2 });
+        assert_eq!(
+            &hits[1].snippet[hits[1].match_start..hits[1].match_end],
+            "target"
+        );
+
+        // XLSX, PPTX, DOCX mixed locations
+        let s1 = "Summary Q1 target\n";
+        let s2 = "Slide text target\n";
+        let s3 = "Body paragraph target.";
+        let mixed_doc = ExtractedDocument {
+            text: format!("{s1}{s2}{s3}"),
+            spans: vec![
+                ExtractedSpan {
+                    byte_offset: 0,
+                    location: MatchLocation::XlsxCell {
+                        sheet: "Sheet1".into(),
+                        cell: "B2".into(),
+                    },
+                },
+                ExtractedSpan {
+                    byte_offset: s1.len(),
+                    location: MatchLocation::PptxSlide { slide: 3 },
+                },
+                ExtractedSpan {
+                    byte_offset: s1.len() + s2.len(),
+                    location: MatchLocation::Paragraph { index: 7 },
+                },
+            ],
+        };
+        let hits = matcher.verify_document(&mixed_doc, 10);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits[0].location,
+            MatchLocation::XlsxCell {
+                sheet: "Sheet1".into(),
+                cell: "B2".into(),
+            }
+        );
+        assert_eq!(hits[1].location, MatchLocation::PptxSlide { slide: 3 });
+        assert_eq!(hits[2].location, MatchLocation::Paragraph { index: 7 });
+    }
+
+    #[test]
+    fn verify_document_match_before_first_span_uses_first_span() {
+        let doc = ExtractedDocument {
+            text: "prefix target later".into(),
+            spans: vec![ExtractedSpan {
+                byte_offset: 10,
+                location: MatchLocation::Paragraph { index: 0 },
+            }],
+        };
+        let hits = literal_matcher("target").verify_document(&doc, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].location, MatchLocation::Paragraph { index: 0 });
+    }
+
+    #[test]
+    fn verify_document_multiline_within_single_span() {
+        let doc = ExtractedDocument {
+            text: "alpha\nbeta needle gamma\ndelta".into(),
+            spans: vec![ExtractedSpan {
+                byte_offset: 0,
+                location: MatchLocation::PdfPage { page: 4 },
+            }],
+        };
+        let hits = literal_matcher("needle").verify_document(&doc, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].location, MatchLocation::PdfPage { page: 4 });
+        assert_eq!(hits[0].snippet, "beta needle gamma");
+        assert_eq!(
+            &hits[0].snippet[hits[0].match_start..hits[0].match_end],
+            "needle"
+        );
+    }
+
+    #[test]
+    fn verify_document_respects_excluded_terms() {
+        let matcher = ContentMatcher {
+            terms: vec![ContentTerm::Literal {
+                text: "invoice".into(),
+                case_sensitive: false,
+                whole_word: false,
+            }],
+            excluded_terms: vec!["draft".into()],
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+
+        let doc = ExtractedDocument {
+            text: "invoice total\ndraft watermark".into(),
+            spans: vec![
+                ExtractedSpan {
+                    byte_offset: 0,
+                    location: MatchLocation::PdfPage { page: 1 },
+                },
+                ExtractedSpan {
+                    byte_offset: 14,
+                    location: MatchLocation::PdfPage { page: 2 },
+                },
+            ],
+        };
+        assert!(matcher.verify_document(&doc, 10).is_empty());
     }
 }

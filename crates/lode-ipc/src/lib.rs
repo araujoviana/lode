@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const FRAME_MAGIC: [u8; 4] = *b"LDIP";
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const FRAME_HEADER_LEN: usize = 12;
-pub const MAX_FRAME_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const INITIAL_READ_CAP: usize = 64 * 1024;
 pub const MAX_EXT_BYTES: usize = 64;
 pub const MAX_LIMITS_JSON_BYTES: usize = 16 * 1024;
 
@@ -190,9 +191,18 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<(u
         )));
     }
 
-    let mut payload = vec![0u8; payload_len];
+    let mut payload = Vec::with_capacity(payload_len.min(INITIAL_READ_CAP));
     if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
+        reader.take(payload_len as u64).read_to_end(&mut payload)?;
+        if payload.len() != payload_len {
+            return Err(LodeError::Io(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated IPC frame payload: got {} of {payload_len} bytes",
+                    payload.len()
+                ),
+            )));
+        }
     }
     Ok(Some((msg_kind, payload)))
 }

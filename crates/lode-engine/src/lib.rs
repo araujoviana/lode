@@ -1,5 +1,7 @@
 //! Search and indexing coordinator for Lode.
 
+pub mod sandbox;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -8,13 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use lode_content_index::{CandidateSet, ContentIndex, ContentMatcher, ContentTerm};
-use lode_core::{
-    AlwaysAcPowerMonitor, ChangeEvent, Checkpoint, ContentHit, DocId, LodeError, ParserLimits,
-    PowerMonitor, PowerStatus, Result, SearchResponse, SkipReason, SkippedEntry, SourceId,
-    SourceKind, atomic_write_file, ensure_private_dir,
+use lode_content_index::{
+    CandidateSet, ContentIndex, ContentMatcher, ContentTerm, DEFAULT_MAX_CACHE_FILE_BYTES,
+    DEFAULT_MAX_DECOMPRESSED_DOC_BYTES, TextCache,
 };
-use lode_extractors::ExtractorRegistry;
+use lode_core::{
+    AlwaysAcPowerMonitor, ChangeEvent, Checkpoint, ContentHit, DocId, ExtractedDocument, LodeError,
+    ParserLimits, ParserSandbox, PowerMonitor, PowerStatus, Result, SearchResponse, SkipReason,
+    SkippedEntry, SourceId, SourceKind, atomic_write_file, ensure_private_dir,
+};
+use lode_extractors::{ExtractorRegistry, is_structured_doc_ext};
 use lode_fallback::{
     DEFAULT_MAX_TEXT_BYTES, ExcludeScope, ExclusionRules, read_bytes_bounded,
     walk_folder_with_exclusions,
@@ -24,11 +29,14 @@ use lode_query::{QueryOptions, QueryTerm, build_query_plan, parse_query};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use sandbox::{InProcessParserSandbox, SubprocessParserSandbox};
+
 const COMMIT_MANIFEST_FILE: &str = "lode_commit.json";
 const COMMIT_MANIFEST_VERSION: u32 = 1;
 const LEGACY_NAME_SNAPSHOT_FILE: &str = "name.idx";
 const LEGACY_ROOTS_FILE: &str = "roots.json";
 const CONTENT_DIR: &str = "content";
+const TEXT_CACHE_FILE: &str = "cache.lz4";
 const MAX_SKIP_LEDGER_ENTRIES: usize = 10_000;
 const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -50,6 +58,19 @@ fn is_strict_name_snapshot(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".idx"))
         .and_then(|s| s.parse::<u64>().ok())
         .is_some_and(|g| format!("name_{g}.idx") == name)
+}
+
+fn is_strict_cache_file(name: &str) -> bool {
+    name.strip_prefix("cache_")
+        .and_then(|s| s.strip_suffix(".lz4"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|g| format!("cache_{g}.lz4") == name)
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
 fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
@@ -176,6 +197,8 @@ struct CommitManifest {
     version: u32,
     commit_gen: u64,
     name_snapshot: String,
+    #[serde(default)]
+    cache_file: Option<String>,
     roots: Vec<PathBuf>,
     #[serde(default)]
     exclusions: Vec<PersistedRule>,
@@ -220,7 +243,10 @@ fn wire_to_scope(scope: PersistedScope) -> ExcludeScope {
 pub struct Engine {
     names: NameIndex,
     contents: ContentIndex,
+    text_cache: TextCache,
     extractors: Arc<ExtractorRegistry>,
+    sandbox: Arc<dyn ParserSandbox>,
+    parser_limits: ParserLimits,
     roots: Vec<PathBuf>,
     checkpoints: Vec<Checkpoint>,
     skip_ledger: Vec<SkippedEntry>,
@@ -258,10 +284,16 @@ impl Engine {
     }
 
     pub fn with_config(config: EngineConfig) -> Self {
+        let extractors = Arc::new(ExtractorRegistry::with_defaults());
+        let sandbox: Arc<dyn ParserSandbox> =
+            Arc::new(InProcessParserSandbox::new(Arc::clone(&extractors)));
         Self {
             names: NameIndex::new(),
             contents: ContentIndex::new(),
-            extractors: Arc::new(ExtractorRegistry::with_defaults()),
+            text_cache: TextCache::new(),
+            extractors,
+            sandbox,
+            parser_limits: ParserLimits::default(),
             roots: Vec::new(),
             checkpoints: Vec::new(),
             skip_ledger: Vec::new(),
@@ -303,20 +335,48 @@ impl Engine {
             }
             let (names, checkpoints) = NameIndex::load_snapshot(&dir.join(&commit.name_snapshot))?;
             let content_dir = dir.join(CONTENT_DIR);
-            let contents = match fs::symlink_metadata(&content_dir) {
+            let (contents, text_cache) = match fs::symlink_metadata(&content_dir) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                         return Err(LodeError::IndexCorrupt(
                             "content directory must be a regular directory".into(),
                         ));
                     }
-                    if content_dir.join("manifest.json").exists() {
+                    let c = if is_regular_file(&content_dir.join("manifest.json")) {
                         ContentIndex::open(&content_dir)?
                     } else {
                         ContentIndex::new()
-                    }
+                    };
+                    let tc = match commit.cache_file.as_deref() {
+                        Some(name) => {
+                            if !is_strict_cache_file(name) && name != TEXT_CACHE_FILE {
+                                return Err(LodeError::IndexCorrupt(format!(
+                                    "invalid cache filename in {COMMIT_MANIFEST_FILE}: {name}"
+                                )));
+                            }
+                            TextCache::load(&content_dir.join(name), DEFAULT_MAX_CACHE_FILE_BYTES)?
+                        }
+                        None => {
+                            let legacy = content_dir.join(TEXT_CACHE_FILE);
+                            if is_regular_file(&legacy) {
+                                TextCache::load(&legacy, DEFAULT_MAX_CACHE_FILE_BYTES)?
+                            } else {
+                                TextCache::new()
+                            }
+                        }
+                    };
+                    (c, tc)
                 }
-                Err(_) => ContentIndex::new(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if commit.cache_file.is_some() {
+                        return Err(LodeError::IndexCorrupt(
+                            "commit manifest references cache file but content directory is missing"
+                                .into(),
+                        ));
+                    }
+                    (ContentIndex::new(), TextCache::new())
+                }
+                Err(e) => return Err(LodeError::Io(e)),
             };
             // Restore persisted exclusions only if caller didn't override with custom rules beyond defaults
             // or merge persisted rules cleanly.
@@ -339,10 +399,16 @@ impl Engine {
                 .checked_add(1)
                 .ok_or_else(|| LodeError::IndexCorrupt("commit_gen exhausted".into()))?;
 
+            let extractors = Arc::new(ExtractorRegistry::with_defaults());
+            let sandbox: Arc<dyn ParserSandbox> =
+                Arc::new(InProcessParserSandbox::new(Arc::clone(&extractors)));
             return Ok(Self {
                 names,
                 contents,
-                extractors: Arc::new(ExtractorRegistry::with_defaults()),
+                text_cache,
+                extractors,
+                sandbox,
+                parser_limits: ParserLimits::default(),
                 roots: commit.roots,
                 checkpoints,
                 skip_ledger: Vec::new(),
@@ -363,10 +429,30 @@ impl Engine {
 
         let (names, checkpoints) = NameIndex::load_snapshot(&name_path)?;
         let content_dir = dir.join(CONTENT_DIR);
-        let contents = if content_dir.join("manifest.json").exists() {
-            ContentIndex::open(&content_dir)?
-        } else {
-            ContentIndex::new()
+        let (contents, text_cache) = match fs::symlink_metadata(&content_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(LodeError::IndexCorrupt(
+                        "content directory must be a regular directory".into(),
+                    ));
+                }
+                let c = if is_regular_file(&content_dir.join("manifest.json")) {
+                    ContentIndex::open(&content_dir)?
+                } else {
+                    ContentIndex::new()
+                };
+                let cache_path = content_dir.join(TEXT_CACHE_FILE);
+                let tc = if is_regular_file(&cache_path) {
+                    TextCache::load(&cache_path, DEFAULT_MAX_CACHE_FILE_BYTES)?
+                } else {
+                    TextCache::new()
+                };
+                (c, tc)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (ContentIndex::new(), TextCache::new())
+            }
+            Err(e) => return Err(LodeError::Io(e)),
         };
         let roots_path = dir.join(LEGACY_ROOTS_FILE);
         let roots = if roots_path.exists() {
@@ -383,11 +469,17 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let extractors = Arc::new(ExtractorRegistry::with_defaults());
+        let sandbox: Arc<dyn ParserSandbox> =
+            Arc::new(InProcessParserSandbox::new(Arc::clone(&extractors)));
 
         Ok(Self {
             names,
             contents,
-            extractors: Arc::new(ExtractorRegistry::with_defaults()),
+            text_cache,
+            extractors,
+            sandbox,
+            parser_limits: ParserLimits::default(),
             roots,
             checkpoints,
             skip_ledger: Vec::new(),
@@ -415,6 +507,21 @@ impl Engine {
         self
     }
 
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn ParserSandbox>) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    pub fn with_worker_binary(mut self, worker_path: PathBuf) -> Self {
+        self.sandbox = Arc::new(SubprocessParserSandbox::new(worker_path));
+        self
+    }
+
+    pub fn with_parser_limits(mut self, limits: ParserLimits) -> Self {
+        self.parser_limits = limits;
+        self
+    }
+
     pub fn yield_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.yield_flag)
     }
@@ -437,24 +544,27 @@ impl Engine {
         }
     }
 
-    fn parser_limits(&self) -> ParserLimits {
-        ParserLimits {
-            max_input_bytes: self.config.max_text_bytes,
-            ..ParserLimits::default()
-        }
-    }
-
-    fn extract_file_text(
+    fn extract_file_document(
         &self,
         path: &Path,
         ext: &str,
-    ) -> std::result::Result<String, (SkipReason, Option<String>)> {
-        let bytes = read_bytes_bounded(path, self.config.max_text_bytes)?;
-        let limits = self.parser_limits();
-        self.extractors
-            .extract(ext, &bytes, &limits)
-            .map(|doc| doc.text)
-            .map_err(|reason| (reason, None))
+    ) -> std::result::Result<ExtractedDocument, (SkipReason, Option<String>)> {
+        if is_structured_doc_ext(ext) {
+            let limits = &self.parser_limits;
+            let bytes = read_bytes_bounded(path, limits.max_input_bytes)?;
+            self.sandbox
+                .extract(ext, &bytes, limits)
+                .map_err(|reason| (reason, None))
+        } else {
+            let bytes = read_bytes_bounded(path, self.config.max_text_bytes)?;
+            let limits = ParserLimits {
+                max_input_bytes: self.config.max_text_bytes,
+                ..self.parser_limits.clone()
+            };
+            self.extractors
+                .extract(ext, &bytes, &limits)
+                .map_err(|reason| (reason, None))
+        }
     }
 
     fn ext_of(path: &Path) -> String {
@@ -510,7 +620,11 @@ impl Engine {
                 if !seen_paths.contains(&old_path) {
                     let removed = self.names.remove_path(source_id, &old_path);
                     self.contents.remove_doc(old_id);
+                    self.text_cache.remove(old_id);
                     self.contents.remove_docs(&removed);
+                    for &rid in &removed {
+                        self.text_cache.remove(rid);
+                    }
                 }
             }
         }
@@ -530,6 +644,7 @@ impl Engine {
                 let (old_id, _doc_id) = self.names.upsert_record(rec);
                 if let Some(prev) = old_id {
                     self.contents.remove_doc(prev);
+                    self.text_cache.remove(prev);
                 }
                 self.record_skip(SkippedEntry {
                     path: rec.path.clone(),
@@ -550,10 +665,11 @@ impl Engine {
             let (old_id, doc_id) = self.names.upsert_record(rec);
             if let Some(prev) = old_id {
                 self.contents.remove_doc(prev);
+                self.text_cache.remove(prev);
             }
             let ext = Self::ext_of(&rec.path);
-            let text = match self.extract_file_text(&rec.path, &ext) {
-                Ok(s) => s,
+            let doc = match self.extract_file_document(&rec.path, &ext) {
+                Ok(d) => d,
                 Err((reason, detail)) => {
                     self.record_skip(SkippedEntry {
                         path: rec.path.clone(),
@@ -563,7 +679,10 @@ impl Engine {
                     continue;
                 }
             };
-            self.contents.index_text(doc_id, &text);
+            self.contents.index_text(doc_id, &doc.text);
+            if is_structured_doc_ext(&ext) || !doc.spans.is_empty() {
+                self.text_cache.insert_document(doc_id, &doc);
+            }
             content_docs += 1;
         }
 
@@ -590,6 +709,9 @@ impl Engine {
                         let removed = self.names.remove_path(sid, path);
                         if !removed.is_empty() {
                             self.contents.remove_docs(&removed);
+                            for &rid in &removed {
+                                self.text_cache.remove(rid);
+                            }
                             summary.deleted += removed.len();
                         }
                     }
@@ -598,12 +720,16 @@ impl Engine {
                     if self.config.exclusions.match_path(&rec.path) == Some(ExcludeScope::All) {
                         let removed = self.names.remove_path(rec.source_id, &rec.path);
                         self.contents.remove_docs(&removed);
+                        for &rid in &removed {
+                            self.text_cache.remove(rid);
+                        }
                         summary.deleted += removed.len();
                         continue;
                     }
                     let (old_id, doc_id) = self.names.upsert_record(rec);
                     if let Some(prev) = old_id {
                         self.contents.remove_doc(prev);
+                        self.text_cache.remove(prev);
                     }
                     summary.upserted += 1;
                     if !rec.is_dir && !rec.is_reparse && self.maybe_index_content(doc_id, &rec.path)
@@ -620,15 +746,25 @@ impl Engine {
                     if self.config.exclusions.match_path(&new_record.path)
                         == Some(ExcludeScope::All)
                     {
-                        let removed = self.names.remove_path(new_record.source_id, old_path);
-                        self.contents.remove_docs(&removed);
-                        summary.deleted += removed.len();
+                        let removed_old = self.names.remove_path(new_record.source_id, old_path);
+                        let removed_new = self
+                            .names
+                            .remove_path(new_record.source_id, &new_record.path);
+                        self.contents.remove_docs(&removed_old);
+                        self.contents.remove_docs(&removed_new);
+                        for &rid in removed_old.iter().chain(removed_new.iter()) {
+                            self.text_cache.remove(rid);
+                        }
+                        summary.deleted += removed_old.len() + removed_new.len();
                         continue;
                     }
                     let rename =
                         self.names
                             .rename_path_detailed(new_record.source_id, old_path, new_record);
                     self.contents.remove_docs(&rename.tombstoned);
+                    for &rid in &rename.tombstoned {
+                        self.text_cache.remove(rid);
+                    }
                     summary.renamed += 1;
                     if !new_record.is_dir && !new_record.is_reparse {
                         if self.maybe_index_content(rename.new_root_id, &new_record.path) {
@@ -671,9 +807,12 @@ impl Engine {
             return false;
         }
         let ext = Self::ext_of(path);
-        match self.extract_file_text(path, &ext) {
-            Ok(text) => {
-                self.contents.index_text(doc_id, &text);
+        match self.extract_file_document(path, &ext) {
+            Ok(doc) => {
+                self.contents.index_text(doc_id, &doc.text);
+                if is_structured_doc_ext(&ext) || !doc.spans.is_empty() {
+                    self.text_cache.insert_document(doc_id, &doc);
+                }
                 true
             }
             Err((reason, detail)) => {
@@ -724,6 +863,14 @@ impl Engine {
         self.names
             .save_snapshot(&dir.join(&name_filename), &self.checkpoints)?;
 
+        let cache_file = if !self.text_cache.is_empty() {
+            let cache_name = format!("cache_{commit_gen}.lz4");
+            self.text_cache.save(&content_dir.join(&cache_name))?;
+            Some(cache_name)
+        } else {
+            None
+        };
+
         let exclusions = self
             .config
             .exclusions
@@ -739,6 +886,7 @@ impl Engine {
             version: COMMIT_MANIFEST_VERSION,
             commit_gen,
             name_snapshot: name_filename.clone(),
+            cache_file: cache_file.clone(),
             roots: self.roots.clone(),
             exclusions,
         };
@@ -750,7 +898,26 @@ impl Engine {
         })?;
         self.commit_gen = next_commit_gen;
 
-        // Clean up superseded versioned `name_<u64>.idx` and legacy files safely.
+        // Clean up superseded versioned `name_<u64>.idx`, `cache_<u64>.lz4`, and legacy files safely.
+        let active_cache = cache_file.as_deref().map(|name| content_dir.join(name));
+        if let Ok(entries) = fs::read_dir(&content_dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let path = entry.path();
+                let is_old_cache = (is_strict_cache_file(&name) || name == TEXT_CACHE_FILE)
+                    && active_cache.as_deref() != Some(path.as_path());
+                if is_old_cache && !self.deferred_cleanup.contains(&path) {
+                    self.deferred_cleanup.push(path);
+                }
+            }
+        }
         let active_name = dir.join(&name_filename);
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -865,7 +1032,10 @@ impl Engine {
                 fs::remove_file(entry.path())?;
             }
         }
-        if has_content_manifest {
+        let content_dir_is_real = fs::symlink_metadata(&content_dir)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+        if content_dir_is_real {
             for entry in fs::read_dir(&content_dir)?.flatten() {
                 let Ok(ft) = entry.file_type() else {
                     continue;
@@ -881,6 +1051,8 @@ impl Engine {
                 } else if ft.is_file()
                     && (name == "manifest.json"
                         || name == "tombstones.roar"
+                        || name == TEXT_CACHE_FILE
+                        || is_strict_cache_file(&name)
                         || name.starts_with(".lode-tmp-")
                         || is_strict_tomb_file(&name))
                 {
@@ -1085,12 +1257,21 @@ impl Engine {
         let max_matches = opts.max_matches_per_file.max(1);
         let name_hit_ids: HashSet<DocId> = name_hits.iter().map(|h| h.doc_id).collect();
 
+        let max_decompressed = usize::try_from(self.parser_limits.max_decompressed_total_bytes)
+            .unwrap_or(DEFAULT_MAX_DECOMPRESSED_DOC_BYTES);
+
         let mut content_hits: Vec<ContentHit> = filtered_ids
             .par_iter()
             .filter_map(|&doc_id| {
                 let meta = self.names.meta(doc_id)?;
-                let text = self.extract_file_text(&meta.path, &meta.ext).ok()?;
-                let matches = matcher.verify_text(&text, max_matches);
+                let matches = match self.text_cache.get_document(doc_id, max_decompressed) {
+                    Ok(Some(doc)) => matcher.verify_document(&doc, max_matches),
+                    Ok(None) => {
+                        let doc = self.extract_file_document(&meta.path, &meta.ext).ok()?;
+                        matcher.verify_document(&doc, max_matches)
+                    }
+                    Err(_) => return None,
+                };
                 if matches.is_empty() {
                     return None;
                 }
