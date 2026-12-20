@@ -1,0 +1,390 @@
+//! Exact match verification and UTF-8-safe snippet extraction for content hits.
+
+use lode_core::{ContentMatch, LodeError, MatchLocation, Result};
+use memchr::{memchr, memchr_iter, memmem, memrchr};
+use regex::{Regex, RegexBuilder};
+
+const MAX_SNIPPET_CHARS: usize = 200;
+
+/// A single positive term in a content search query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentTerm {
+    Literal {
+        text: String,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
+    Regex {
+        pattern: String,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
+}
+
+/// Uncompiled content matcher holding positive and excluded terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentMatcher {
+    pub terms: Vec<ContentTerm>,
+    pub excluded_terms: Vec<String>,
+}
+
+enum CompiledTerm {
+    Empty,
+    LiteralCaseSensitive {
+        finder: Box<memmem::Finder<'static>>,
+        needle_len: usize,
+        whole_word: bool,
+    },
+    Regex {
+        regex: Regex,
+        whole_word: bool,
+    },
+}
+
+/// Pre-compiled content matcher safe to share across parallel worker threads.
+pub struct CompiledMatcher {
+    terms: Vec<CompiledTerm>,
+    excluded: Vec<Regex>,
+}
+
+#[inline]
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[inline]
+fn has_whole_word_boundary(haystack: &str, start: usize, end: usize) -> bool {
+    let left_ok = start == 0
+        || !haystack[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_char);
+    let right_ok =
+        end == haystack.len() || !haystack[end..].chars().next().is_some_and(is_word_char);
+    left_ok && right_ok
+}
+
+impl CompiledTerm {
+    fn collect_matches(&self, text: &str, cap: usize, out: &mut Vec<(usize, usize)>) -> bool {
+        let mut found_any = false;
+        match self {
+            Self::Empty => return false,
+            Self::LiteralCaseSensitive {
+                finder,
+                needle_len,
+                whole_word,
+            } => {
+                let bytes = text.as_bytes();
+                let mut offset = 0usize;
+                let mut collected = 0usize;
+                while let Some(rel) = finder.find(&bytes[offset..]) {
+                    let start = offset + rel;
+                    let end = start + *needle_len;
+                    if text.is_char_boundary(start)
+                        && text.is_char_boundary(end)
+                        && (!*whole_word || has_whole_word_boundary(text, start, end))
+                    {
+                        found_any = true;
+                        if collected < cap {
+                            out.push((start, end));
+                            collected += 1;
+                        }
+                        if collected >= cap {
+                            break;
+                        }
+                    }
+                    let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                    offset = start + step;
+                    if offset >= bytes.len() {
+                        break;
+                    }
+                }
+            }
+            Self::Regex { regex, whole_word } => {
+                let mut collected = 0usize;
+                for m in regex.find_iter(text) {
+                    if *whole_word && !has_whole_word_boundary(text, m.start(), m.end()) {
+                        continue;
+                    }
+                    found_any = true;
+                    if collected < cap {
+                        out.push((m.start(), m.end()));
+                        collected += 1;
+                    }
+                    if collected >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        found_any
+    }
+}
+
+impl ContentMatcher {
+    /// Pre-compile all positive and excluded terms once before scanning files.
+    pub fn compile(&self) -> Result<CompiledMatcher> {
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for term in &self.terms {
+            let compiled = match term {
+                ContentTerm::Literal {
+                    text,
+                    case_sensitive,
+                    whole_word,
+                } => {
+                    if text.is_empty() {
+                        CompiledTerm::Empty
+                    } else if *case_sensitive {
+                        CompiledTerm::LiteralCaseSensitive {
+                            finder: Box::new(memmem::Finder::new(text.as_bytes()).into_owned()),
+                            needle_len: text.len(),
+                            whole_word: *whole_word,
+                        }
+                    } else {
+                        let escaped = regex::escape(text);
+                        let regex = RegexBuilder::new(&escaped)
+                            .case_insensitive(true)
+                            .build()
+                            .map_err(|e| LodeError::InvalidRegex {
+                                pattern: text.clone(),
+                                message: e.to_string(),
+                            })?;
+                        CompiledTerm::Regex {
+                            regex,
+                            whole_word: *whole_word,
+                        }
+                    }
+                }
+                ContentTerm::Regex {
+                    pattern,
+                    case_sensitive,
+                    whole_word,
+                } => {
+                    let regex = RegexBuilder::new(pattern)
+                        .case_insensitive(!*case_sensitive)
+                        .build()
+                        .map_err(|e| LodeError::InvalidRegex {
+                            pattern: pattern.clone(),
+                            message: e.to_string(),
+                        })?;
+                    CompiledTerm::Regex {
+                        regex,
+                        whole_word: *whole_word,
+                    }
+                }
+            };
+            terms.push(compiled);
+        }
+
+        let mut excluded = Vec::new();
+        for excl in &self.excluded_terms {
+            if excl.is_empty() {
+                continue;
+            }
+            let escaped = regex::escape(excl);
+            let regex = RegexBuilder::new(&escaped)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| LodeError::InvalidRegex {
+                    pattern: excl.clone(),
+                    message: e.to_string(),
+                })?;
+            excluded.push(regex);
+        }
+
+        Ok(CompiledMatcher { terms, excluded })
+    }
+}
+
+#[inline]
+fn line_end_at(bytes: &[u8], from: usize) -> usize {
+    let raw_end = memchr(b'\n', &bytes[from..]).map_or(bytes.len(), |rel| from + rel);
+    if raw_end > from && bytes[raw_end - 1] == b'\r' {
+        raw_end - 1
+    } else {
+        raw_end
+    }
+}
+
+#[inline]
+fn step_back_chars(text: &str, start: usize, bound: usize, count: usize) -> usize {
+    if count == 0 || start <= bound {
+        return start.max(bound);
+    }
+    let mut pos = start;
+    let mut remaining = count;
+    for (idx, _) in text[bound..start].char_indices().rev() {
+        pos = bound + idx;
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    pos
+}
+
+#[inline]
+fn step_forward_chars(text: &str, start: usize, bound: usize, count: usize) -> usize {
+    if count == 0 || start >= bound {
+        return start.min(bound);
+    }
+    let mut pos = start;
+    let mut remaining = count;
+    for (idx, ch) in text[start..bound].char_indices() {
+        pos = start + idx + ch.len_utf8();
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    pos
+}
+
+fn build_snippet(
+    text: &str,
+    m_start: usize,
+    m_end: usize,
+    line_start: usize,
+) -> (String, usize, usize) {
+    let bytes = text.as_bytes();
+    let base_start = line_start;
+    let base_end = line_end_at(bytes, m_end.max(line_start)).max(m_end);
+    let base_slice = &text[base_start..base_end];
+    let base_chars = base_slice.chars().count();
+
+    let (mut win_start, mut win_end) = if base_chars <= MAX_SNIPPET_CHARS {
+        (base_start, base_end)
+    } else {
+        let match_chars = text[m_start..m_end].chars().count();
+        if match_chars >= MAX_SNIPPET_CHARS {
+            let end = step_forward_chars(text, m_start, base_end, MAX_SNIPPET_CHARS);
+            return (text[m_start..end].to_owned(), 0, end - m_start);
+        }
+        let budget = MAX_SNIPPET_CHARS - match_chars;
+        let before_target = budget / 2;
+        let after_target = budget - before_target;
+
+        let mut ws = step_back_chars(text, m_start, base_start, before_target);
+        let mut we = step_forward_chars(text, m_end, base_end, after_target);
+
+        let before_used = text[ws..m_start].chars().count();
+        let after_used = text[m_end..we].chars().count();
+        if before_used < before_target {
+            we = step_forward_chars(text, we, base_end, before_target - before_used);
+        } else if after_used < after_target {
+            ws = step_back_chars(text, ws, base_start, after_target - after_used);
+        }
+        (ws, we)
+    };
+
+    // Trim leading/trailing whitespace outside the matched span.
+    while win_start < m_start {
+        let Some(ch) = text[win_start..m_start].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        win_start += ch.len_utf8();
+    }
+    while win_end > m_end {
+        let Some(ch) = text[m_end..win_end].chars().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        win_end -= ch.len_utf8();
+    }
+
+    let snippet = text[win_start..win_end].to_owned();
+    let match_start = m_start - win_start;
+    let match_end = m_end.min(win_end) - win_start;
+    (snippet, match_start, match_end)
+}
+
+impl CompiledMatcher {
+    /// Verify `text` against all excluded and positive terms, returning up to
+    /// `max_matches` UTF-8-safe context snippets with 1-based line/column positions.
+    pub fn verify_text(&self, text: &str, max_matches: usize) -> Vec<ContentMatch> {
+        for excl in &self.excluded {
+            if excl.is_match(text) {
+                return Vec::new();
+            }
+        }
+        if self.terms.is_empty() || max_matches == 0 {
+            return Vec::new();
+        }
+
+        let per_term_cap = max_matches.max(1);
+        let mut per_term_spans: Vec<Vec<(usize, usize)>> = Vec::with_capacity(self.terms.len());
+        for term in &self.terms {
+            let mut local = Vec::new();
+            if !term.collect_matches(text, per_term_cap, &mut local) {
+                return Vec::new();
+            }
+            per_term_spans.push(local);
+        }
+
+        // Reserve one span per distinct positive term first so later terms
+        // are not crowded out by frequent earlier terms in multi-term queries.
+        let mut chosen: Vec<(usize, usize)> = Vec::with_capacity(max_matches);
+        for local in &per_term_spans {
+            if chosen.len() >= max_matches {
+                break;
+            }
+            if let Some(&first) = local.first()
+                && !chosen.contains(&first)
+            {
+                chosen.push(first);
+            }
+        }
+        if chosen.len() < max_matches {
+            let mut rest: Vec<(usize, usize)> = per_term_spans.into_iter().flatten().collect();
+            rest.sort_unstable();
+            rest.dedup();
+            for span in rest {
+                if chosen.len() >= max_matches {
+                    break;
+                }
+                if !chosen.contains(&span) {
+                    chosen.push(span);
+                }
+            }
+        }
+        chosen.sort_unstable();
+        let spans = chosen;
+
+        let bytes = text.as_bytes();
+        let mut results = Vec::with_capacity(spans.len());
+        let mut last_byte = 0usize;
+        let mut line = 1u32;
+        let mut line_start = 0usize;
+
+        for (m_start, m_end) in spans {
+            if m_start > last_byte {
+                let slice = &bytes[last_byte..m_start];
+                let newlines = memchr_iter(b'\n', slice).count();
+                if newlines > 0 {
+                    line = line.saturating_add(u32::try_from(newlines).unwrap_or(u32::MAX));
+                    if let Some(rel) = memrchr(b'\n', slice) {
+                        line_start = last_byte + rel + 1;
+                    }
+                }
+                last_byte = m_start;
+            }
+            let col = 1u32.saturating_add(
+                u32::try_from(text[line_start..m_start].chars().count()).unwrap_or(u32::MAX),
+            );
+            let (snippet, match_start, match_end) = build_snippet(text, m_start, m_end, line_start);
+            results.push(ContentMatch {
+                location: MatchLocation::Line { line, col },
+                snippet,
+                match_start,
+                match_end,
+            });
+        }
+
+        results
+    }
+}

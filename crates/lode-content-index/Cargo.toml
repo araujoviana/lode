@@ -9,5 +9,4 @@ description = "Delta-varint trigram content index and match verifier for Lode"
 [dependencies]
 lode-core = { workspace = true }
 memchr = { workspace = true }
-rayon = { workspace = true }
 regex = { workspace = true }
