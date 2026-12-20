@@ -91,6 +91,33 @@ impl ChangeStream for NotifyWatcher {
             }
         }
 
+        // On Windows, ReadDirectoryChangesW emits RenameMode::From and RenameMode::To
+        // as two consecutive events without RenameMode::Both or a tracker cookie.
+        // Wait briefly so an immediately-following RenameMode::To lands in this batch.
+        if raw.len() < MAX_BATCH_EVENTS
+            && matches!(
+                raw.last().map(|ev| ev.kind),
+                Some(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            )
+        {
+            let pair_wait =
+                Duration::from_millis(15).min(deadline.saturating_duration_since(Instant::now()));
+            if !pair_wait.is_zero()
+                && let Ok(Ok(event)) = self.rx.recv_timeout(pair_wait)
+            {
+                raw.push(event);
+                while raw.len() < MAX_BATCH_EVENTS {
+                    match self.rx.try_recv() {
+                        Ok(Ok(ev)) => raw.push(ev),
+                        Ok(Err(err)) => {
+                            return Err(LodeError::Other(format!("watcher error: {err}")));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
         translate_events(
             &raw,
             self.source_id,
@@ -110,6 +137,47 @@ fn upsert_or_delete(path: PathBuf, source_id: SourceId, source_kind: SourceKind)
     match record_from_path(&path, source_id, source_kind) {
         Some(record) => ChangeEvent::Upsert(record),
         None => ChangeEvent::Delete { path },
+    }
+}
+
+fn emit_rename(
+    old_path: &Path,
+    new_path: &Path,
+    source_id: SourceId,
+    source_kind: SourceKind,
+    exclusions: &ExclusionRules,
+    batch: &mut Vec<ChangeEvent>,
+) {
+    match (
+        is_excluded_all(exclusions, old_path),
+        is_excluded_all(exclusions, new_path),
+    ) {
+        (true, true) => {}
+        (true, false) => {
+            if let Some(rec) = record_from_path(new_path, source_id, source_kind) {
+                coalesce_push(batch, ChangeEvent::Upsert(rec));
+            }
+        }
+        (false, true) => {
+            coalesce_push(
+                batch,
+                ChangeEvent::Delete {
+                    path: old_path.to_path_buf(),
+                },
+            );
+        }
+        (false, false) => {
+            let change = match record_from_path(new_path, source_id, source_kind) {
+                Some(new_record) => ChangeEvent::Rename {
+                    old_path: old_path.to_path_buf(),
+                    new_record,
+                },
+                None => ChangeEvent::Delete {
+                    path: old_path.to_path_buf(),
+                },
+            };
+            coalesce_push(batch, change);
+        }
     }
 }
 
@@ -138,7 +206,9 @@ fn translate_events(
     }
 
     let mut batch = Vec::new();
-    for ev in events {
+    let mut i = 0;
+    while i < events.len() {
+        let ev = &events[i];
         match ev.kind {
             EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any) => {
                 for path in &ev.paths {
@@ -153,39 +223,14 @@ fn translate_events(
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
                 if ev.paths.len() >= 2 {
-                    let old_path = &ev.paths[0];
-                    let new_path = &ev.paths[1];
-                    match (
-                        is_excluded_all(exclusions, old_path),
-                        is_excluded_all(exclusions, new_path),
-                    ) {
-                        (true, true) => {}
-                        (true, false) => {
-                            if let Some(rec) = record_from_path(new_path, source_id, source_kind) {
-                                coalesce_push(&mut batch, ChangeEvent::Upsert(rec));
-                            }
-                        }
-                        (false, true) => {
-                            coalesce_push(
-                                &mut batch,
-                                ChangeEvent::Delete {
-                                    path: old_path.clone(),
-                                },
-                            );
-                        }
-                        (false, false) => {
-                            let change = match record_from_path(new_path, source_id, source_kind) {
-                                Some(new_record) => ChangeEvent::Rename {
-                                    old_path: old_path.clone(),
-                                    new_record,
-                                },
-                                None => ChangeEvent::Delete {
-                                    path: old_path.clone(),
-                                },
-                            };
-                            coalesce_push(&mut batch, change);
-                        }
-                    }
+                    emit_rename(
+                        &ev.paths[0],
+                        &ev.paths[1],
+                        source_id,
+                        source_kind,
+                        exclusions,
+                        &mut batch,
+                    );
                 } else if let Some(path) = ev.paths.first()
                     && !is_excluded_all(exclusions, path)
                 {
@@ -196,6 +241,32 @@ fn translate_events(
                 }
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                if ev.paths.len() == 1
+                    && !ev
+                        .tracker()
+                        .is_some_and(|t| paired_from.contains(&(t, ev.paths[0].clone())))
+                    && let Some(next) = events.get(i + 1)
+                    && matches!(
+                        next.kind,
+                        EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                    )
+                    && next.paths.len() == 1
+                    && !next
+                        .tracker()
+                        .is_some_and(|t| paired_to.contains(&(t, next.paths[0].clone())))
+                    && ev.tracker() == next.tracker()
+                {
+                    emit_rename(
+                        &ev.paths[0],
+                        &next.paths[0],
+                        source_id,
+                        source_kind,
+                        exclusions,
+                        &mut batch,
+                    );
+                    i += 2;
+                    continue;
+                }
                 for path in &ev.paths {
                     if is_excluded_all(exclusions, path) {
                         continue;
@@ -250,6 +321,7 @@ fn translate_events(
                 ModifyKind::Name(RenameMode::Other) | ModifyKind::Metadata(_) | ModifyKind::Other,
             ) => {}
         }
+        i += 1;
     }
 
     out.extend(batch);
@@ -490,6 +562,44 @@ mod tests {
             &ExclusionRules::empty(),
             &mut out,
         );
+
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            ChangeEvent::Rename { old_path, new_record }
+                if old_path == &old_p && new_record.path == new_p
+        ));
+    }
+
+    #[test]
+    fn rename_from_to_without_both_coalesces_to_single_rename() {
+        let dir = tempdir().unwrap();
+        let old_p = dir.path().join("alpha.txt");
+        let new_p = dir.path().join("beta.txt");
+        fs::write(&new_p, "data").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .add_path(old_p.clone())))
+            .unwrap();
+        tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::To,
+        )))
+        .add_path(new_p.clone())))
+            .unwrap();
+
+        let mut watcher = NotifyWatcher::from_receiver(
+            rx,
+            SourceId(0),
+            SourceKind::Folder,
+            ExclusionRules::empty(),
+        );
+        let mut out = Vec::new();
+        watcher
+            .next_batch(&mut out, Duration::from_millis(50))
+            .unwrap();
 
         assert_eq!(out.len(), 1);
         assert!(matches!(
