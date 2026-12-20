@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use lode_core::MatchLocation;
-use lode_engine::{Engine, SearchOptions};
+use lode_core::{LodeError, MatchLocation};
+use lode_engine::{Engine, EngineConfig, SearchOptions};
+use lode_fallback::{ExcludeScope, ExclusionRules};
 
 #[derive(Debug, Parser)]
 #[command(name = "lode", version, about = "Fast file name and content search")]
@@ -14,13 +15,31 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Search file names and contents under a root folder.
+    /// Index a folder and persist the index to `--index-dir`.
+    Index {
+        /// Folder to index.
+        #[arg(long)]
+        root: PathBuf,
+        /// Directory where index files are saved.
+        #[arg(long = "index-dir")]
+        index_dir: PathBuf,
+        /// Additional exclusion glob(s) (excluded from both name and content).
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search file names and contents (from a persisted `--index-dir` or `--root`).
     Search {
         /// Plain-text or filter query (e.g. `ext:rs invoice -draft`).
         query: String,
-        /// Folder to index and search (persistent indexes land in M2).
+        /// Folder to index ad-hoc (or add/reconcile into `--index-dir`).
         #[arg(long)]
-        root: PathBuf,
+        root: Option<PathBuf>,
+        /// Persisted index directory.
+        #[arg(long = "index-dir")]
+        index_dir: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -39,15 +58,27 @@ enum Command {
     },
     /// Show indexing statistics and optionally skipped files.
     Status {
-        /// Folder to index and inspect.
+        /// Folder to index ad-hoc.
         #[arg(long)]
-        root: PathBuf,
+        root: Option<PathBuf>,
+        /// Persisted index directory.
+        #[arg(long = "index-dir")]
+        index_dir: Option<PathBuf>,
         /// Include the full skip ledger (with reasons).
         #[arg(long)]
         skipped: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+    },
+    /// Delete Lode index artifacts from `--index-dir`.
+    Purge {
+        /// Persisted index directory to clean.
+        #[arg(long = "index-dir")]
+        index_dir: PathBuf,
+        /// Confirm deletion.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -61,19 +92,78 @@ fn format_location(loc: &MatchLocation) -> String {
     }
 }
 
+fn load_engine(
+    root: Option<PathBuf>,
+    index_dir: Option<PathBuf>,
+    excludes: &[String],
+) -> lode_core::Result<Engine> {
+    if root.is_none() && index_dir.is_none() {
+        return Err(LodeError::Other(
+            "provide at least one of --root or --index-dir".into(),
+        ));
+    }
+    let mut rules = ExclusionRules::default_desktop();
+    for pat in excludes {
+        rules.add_rule(pat, ExcludeScope::All)?;
+    }
+    let mut engine = Engine::open_or_create(EngineConfig {
+        index_dir,
+        exclusions: rules,
+        ..EngineConfig::default()
+    })?;
+    if let Some(r) = root {
+        engine.index_folder(&r)?;
+    }
+    Ok(engine)
+}
+
 fn run(cli: Cli) -> lode_core::Result<()> {
     match cli.command {
+        Command::Index {
+            root,
+            index_dir,
+            excludes,
+            json,
+        } => {
+            let mut rules = ExclusionRules::default_desktop();
+            for pat in &excludes {
+                rules.add_rule(pat, ExcludeScope::All)?;
+            }
+            let mut engine = Engine::open_or_create(EngineConfig {
+                index_dir: Some(index_dir.clone()),
+                exclusions: rules,
+                ..EngineConfig::default()
+            })?;
+            let summary = engine.index_folder(&root)?;
+            engine.save()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary)
+                        .map_err(|e| LodeError::Other(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Indexed {} records ({} content docs, {} skipped) into {} ({} ms)",
+                    summary.total_records,
+                    summary.files_indexed_content,
+                    summary.files_skipped,
+                    index_dir.display(),
+                    summary.elapsed_ms
+                );
+            }
+        }
         Command::Search {
             query,
             root,
+            index_dir,
             json,
             case_sensitive,
             whole_word,
             regex,
             limit,
         } => {
-            let mut engine = Engine::new();
-            engine.index_folder(&root)?;
+            let engine = load_engine(root, index_dir, &[])?;
             let resp = engine.search(
                 &query,
                 SearchOptions {
@@ -88,7 +178,7 @@ fn run(cli: Cli) -> lode_core::Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resp)
-                        .map_err(|e| lode_core::LodeError::Other(e.to_string()))?
+                        .map_err(|e| LodeError::Other(e.to_string()))?
                 );
             } else {
                 println!(
@@ -115,17 +205,17 @@ fn run(cli: Cli) -> lode_core::Result<()> {
         }
         Command::Status {
             root,
+            index_dir,
             skipped,
             json,
         } => {
-            let mut engine = Engine::new();
-            engine.index_folder(&root)?;
+            let engine = load_engine(root, index_dir, &[])?;
             let status = engine.status(skipped);
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&status)
-                        .map_err(|e| lode_core::LodeError::Other(e.to_string()))?
+                        .map_err(|e| LodeError::Other(e.to_string()))?
                 );
             } else {
                 println!("Roots: {}", status.roots.len());
@@ -133,6 +223,7 @@ fn run(cli: Cli) -> lode_core::Result<()> {
                 println!("Name trigrams: {}", status.unique_name_trigrams);
                 println!("Content docs: {}", status.content_docs);
                 println!("Content trigrams: {}", status.unique_content_trigrams);
+                println!("Content segments: {}", status.content_segments);
                 println!("Skipped entries: {}", status.skipped_count);
                 if let Some(entries) = &status.skipped {
                     for s in entries {
@@ -143,6 +234,15 @@ fn run(cli: Cli) -> lode_core::Result<()> {
                     }
                 }
             }
+        }
+        Command::Purge { index_dir, yes } => {
+            if !yes {
+                return Err(LodeError::Other(
+                    "refusing to purge without --yes confirmation".into(),
+                ));
+            }
+            Engine::purge_index_dir(&index_dir)?;
+            println!("Purged Lode index artifacts from {}", index_dir.display());
         }
     }
     Ok(())

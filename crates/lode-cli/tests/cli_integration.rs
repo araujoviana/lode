@@ -69,9 +69,96 @@ fn cli_search_human_and_json_output() {
 }
 
 #[test]
-fn cli_reports_invalid_regex_with_nonzero_exit() {
+fn cli_index_persisted_search_status_and_purge_lifecycle() {
+    let corpus = tempdir().unwrap();
+    let idx_dir = tempdir().unwrap();
+    fs::write(corpus.path().join("plan.md"), "persisted_token_42\n").unwrap();
+    fs::create_dir_all(corpus.path().join("ignored_dir")).unwrap();
+    fs::write(
+        corpus.path().join("ignored_dir/skip.txt"),
+        "persisted_token_42\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lode");
+
+    // 1. Index & persist
+    let out = Command::new(bin)
+        .args([
+            "index",
+            "--root",
+            corpus.path().to_str().unwrap(),
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--exclude",
+            "ignored_dir",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Search using persisted index only (no --root!)
+    let out = Command::new(bin)
+        .args([
+            "search",
+            "persisted_token_42",
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let resp: SearchResponse = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp.content_total, 1);
+    assert!(resp.content_hits[0].path.ends_with("plan.md"));
+
+    // 3. Status reads persisted index
+    let out = Command::new(bin)
+        .args([
+            "status",
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["content_docs"], 1);
+    assert_eq!(val["content_segments"], 1);
+
+    // 4. Purge refuses without --yes, succeeds with --yes
+    let out = Command::new(bin)
+        .args(["purge", "--index-dir", idx_dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(idx_dir.path().join("name.idx").exists());
+
+    let out = Command::new(bin)
+        .args([
+            "purge",
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!idx_dir.path().join("name.idx").exists());
+}
+
+#[test]
+fn cli_reports_invalid_regex_and_missing_root_with_nonzero_exit() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let missing = dir.path().join("nope");
 
     let bin = env!("CARGO_BIN_EXE_lode");
     let out = Command::new(bin)
@@ -85,17 +172,16 @@ fn cli_reports_invalid_regex_with_nonzero_exit() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("invalid regex"));
-}
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid regex"));
 
-#[test]
-fn cli_reports_missing_root_with_nonzero_exit() {
-    let dir = tempdir().unwrap();
-    let missing = dir.path().join("nope");
-    let bin = env!("CARGO_BIN_EXE_lode");
     let out = Command::new(bin)
         .args(["search", "hello", "--root", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let out = Command::new(bin)
+        .args(["search", "hello"])
         .output()
         .unwrap();
     assert!(!out.status.success());
