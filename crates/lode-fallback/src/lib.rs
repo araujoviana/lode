@@ -1,9 +1,14 @@
+pub mod exclusions;
+pub mod watcher;
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+pub use exclusions::{ExcludeScope, ExclusionRule, ExclusionRules};
 use lode_core::{LodeError, Result, SkipReason, SkippedEntry, SourceId, SourceKind, VolumeRecord};
+pub use watcher::NotifyWatcher;
 
 /// Maximum bytes read when checking for NUL bytes to classify a file as binary.
 pub const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -63,6 +68,12 @@ pub fn read_text_bounded(
     })?;
     if is_reparse_point(&meta) {
         return Err((SkipReason::SymlinkOrJunction, None));
+    }
+    if !meta.file_type().is_file() {
+        return Err((
+            SkipReason::UnsupportedFormat,
+            Some("not a regular file".into()),
+        ));
     }
     if meta.len() > max_bytes {
         return Err((
@@ -138,13 +149,71 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
+pub(crate) fn record_from_path(
+    path: &Path,
+    source_id: SourceId,
+    source_kind: SourceKind,
+) -> Option<VolumeRecord> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let parent_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    Some(record_from_meta(
+        path.to_path_buf(),
+        parent_path,
+        name,
+        &meta,
+        source_id,
+        source_kind,
+    ))
+}
+
+fn record_from_meta(
+    path: PathBuf,
+    parent_path: Option<PathBuf>,
+    name: String,
+    meta: &fs::Metadata,
+    source_id: SourceId,
+    source_kind: SourceKind,
+) -> VolumeRecord {
+    let is_dir = meta.is_dir();
+    VolumeRecord {
+        path,
+        parent_path,
+        name,
+        size: if is_dir { 0 } else { meta.len() },
+        mtime_ms: mtime_ms(meta),
+        is_dir,
+        is_reparse: is_reparse_point(meta),
+        source_id,
+        source_kind,
+    }
+}
+
 /// Walks `root` iteratively without following directory symlinks or Windows
-/// junctions/reparse points, recording unreadable entries in `skipped`.
-pub fn walk_folder(
+/// junctions/reparse points, applying `exclusions` and recording skipped entries.
+pub fn walk_folder_with_exclusions(
     root: &Path,
     source_id: SourceId,
     source_kind: SourceKind,
+    exclusions: &ExclusionRules,
 ) -> Result<WalkOutput> {
+    let mut out = WalkOutput::default();
+
+    if exclusions.match_path(root) == Some(ExcludeScope::All) {
+        out.skipped.push(SkippedEntry {
+            path: root.to_path_buf(),
+            reason: SkipReason::ExcludedByRule,
+            detail: None,
+        });
+        return Ok(out);
+    }
+
     let root_meta = fs::symlink_metadata(root).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             LodeError::Other(format!("root path does not exist: {}", root.display()))
@@ -153,24 +222,21 @@ pub fn walk_folder(
         }
     })?;
 
-    let mut out = WalkOutput::default();
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.to_string_lossy().into_owned());
 
-    let root_is_dir = root_meta.is_dir();
-    out.records.push(VolumeRecord {
-        path: root.to_path_buf(),
-        parent_path: root.parent().map(Path::to_path_buf),
-        name: root_name,
-        size: if root_is_dir { 0 } else { root_meta.len() },
-        mtime_ms: mtime_ms(&root_meta),
-        is_dir: root_is_dir,
-        is_reparse: is_reparse_point(&root_meta),
+    let root_record = record_from_meta(
+        root.to_path_buf(),
+        root.parent().map(Path::to_path_buf),
+        root_name,
+        &root_meta,
         source_id,
         source_kind,
-    });
+    );
+    let root_is_dir = root_record.is_dir;
+    out.records.push(root_record);
 
     if !root_is_dir {
         return Ok(out);
@@ -208,6 +274,16 @@ pub fn walk_folder(
                 }
             };
             let path = entry.path();
+
+            if exclusions.match_path(&path) == Some(ExcludeScope::All) {
+                out.skipped.push(SkippedEntry {
+                    path,
+                    reason: SkipReason::ExcludedByRule,
+                    detail: None,
+                });
+                continue;
+            }
+
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -226,20 +302,17 @@ pub fn walk_folder(
             };
 
             let name = entry.file_name().to_string_lossy().into_owned();
-            let reparse = is_reparse_point(&meta);
-            let is_dir = meta.is_dir();
-
-            out.records.push(VolumeRecord {
-                path: path.clone(),
-                parent_path: Some(dir.clone()),
+            let record = record_from_meta(
+                path.clone(),
+                Some(dir.clone()),
                 name,
-                size: if is_dir { 0 } else { meta.len() },
-                mtime_ms: mtime_ms(&meta),
-                is_dir,
-                is_reparse: reparse,
+                &meta,
                 source_id,
                 source_kind,
-            });
+            );
+            let reparse = record.is_reparse;
+            let is_dir = record.is_dir;
+            out.records.push(record);
 
             if reparse {
                 out.skipped.push(SkippedEntry {
@@ -257,6 +330,16 @@ pub fn walk_folder(
     }
 
     Ok(out)
+}
+
+/// Walks `root` iteratively without following directory symlinks or Windows
+/// junctions/reparse points, recording unreadable entries in `skipped`.
+pub fn walk_folder(
+    root: &Path,
+    source_id: SourceId,
+    source_kind: SourceKind,
+) -> Result<WalkOutput> {
+    walk_folder_with_exclusions(root, source_id, source_kind, &ExclusionRules::empty())
 }
 
 #[cfg(test)]
@@ -329,5 +412,76 @@ mod tests {
         fs::write(&bin, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
         assert!(!file_is_likely_binary(&txt).unwrap());
         assert!(file_is_likely_binary(&bin).unwrap());
+    }
+
+    #[test]
+    fn walk_folder_with_exclusions_skips_all_and_keeps_content_only() {
+        let dir = tempdir().unwrap();
+        let secret_dir = dir.path().join("secret");
+        let nm_dir = dir.path().join("node_modules");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::create_dir_all(&nm_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(secret_dir.join("hidden.txt"), "top secret").unwrap();
+        fs::write(nm_dir.join("pkg.js"), "module.exports = {}").unwrap();
+        fs::write(src_dir.join("app.rs"), "fn main() {}").unwrap();
+        fs::write(src_dir.join("app.min.js"), "var a=1;").unwrap();
+
+        let mut rules = ExclusionRules::empty();
+        rules.add_rule("secret", ExcludeScope::All).unwrap();
+        rules
+            .add_rule("node_modules", ExcludeScope::ContentOnly)
+            .unwrap();
+        rules.add_rule("*.min.js", ExcludeScope::All).unwrap();
+
+        let out = walk_folder_with_exclusions(dir.path(), SourceId(2), SourceKind::Folder, &rules)
+            .unwrap();
+
+        let names: Vec<&str> = out.records.iter().map(|r| r.name.as_str()).collect();
+        // `All` entries and descendants under `secret/` must be absent.
+        assert!(!names.contains(&"secret"));
+        assert!(!names.contains(&"hidden.txt"));
+        assert!(!names.contains(&"app.min.js"));
+
+        // `ContentOnly` dir and its children must be kept in records.
+        assert!(names.contains(&"node_modules"));
+        assert!(names.contains(&"pkg.js"));
+        assert!(names.contains(&"app.rs"));
+
+        // Skipped entries must record `ExcludedByRule` for `secret` and `app.min.js` (not hidden.txt).
+        assert!(
+            out.skipped
+                .iter()
+                .any(|s| s.path == secret_dir && s.reason == SkipReason::ExcludedByRule)
+        );
+        assert!(out.skipped.iter().any(
+            |s| s.path == src_dir.join("app.min.js") && s.reason == SkipReason::ExcludedByRule
+        ));
+        assert!(
+            !out.skipped
+                .iter()
+                .any(|s| s.path == secret_dir.join("hidden.txt"))
+        );
+        assert!(!out.skipped.iter().any(|s| s.path == nm_dir));
+    }
+
+    #[test]
+    fn walk_folder_with_exclusions_skips_excluded_root() {
+        let dir = tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("child.txt"), "x").unwrap();
+
+        let mut rules = ExclusionRules::empty();
+        rules.add_rule("blocked", ExcludeScope::All).unwrap();
+
+        let out =
+            walk_folder_with_exclusions(&blocked, SourceId(0), SourceKind::Folder, &rules).unwrap();
+        assert!(out.records.is_empty());
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(out.skipped[0].path, blocked);
+        assert_eq!(out.skipped[0].reason, SkipReason::ExcludedByRule);
     }
 }
