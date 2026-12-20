@@ -191,9 +191,16 @@ pub struct Checkpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeEvent {
     Upsert(VolumeRecord),
-    Rename { old_path: PathBuf, new_record: VolumeRecord },
-    Delete { path: PathBuf },
-    SecurityChanged { path: PathBuf },
+    Rename {
+        old_path: PathBuf,
+        new_record: VolumeRecord,
+    },
+    Delete {
+        path: PathBuf,
+    },
+    SecurityChanged {
+        path: PathBuf,
+    },
 }
 
 /// Outcome of attempting incremental catch-up from a saved `Checkpoint`.

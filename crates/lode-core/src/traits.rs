@@ -8,8 +8,7 @@ use crate::types::{
 
 /// Narrow abstraction over a volume indexer (NTFS service, folder scanner, etc.).
 pub trait VolumeSource: Send {
-    fn snapshot(&mut self, sink: &mut dyn FnMut(VolumeRecord) -> Result<()>)
-        -> Result<Checkpoint>;
+    fn snapshot(&mut self, sink: &mut dyn FnMut(VolumeRecord) -> Result<()>) -> Result<Checkpoint>;
     fn changes_since(
         &mut self,
         checkpoint: &Checkpoint,

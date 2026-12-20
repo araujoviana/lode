@@ -22,7 +22,11 @@ pub fn fold_ascii_lower(b: u8) -> u8 {
 /// Pack three bytes into an ASCII-lowercased trigram.
 #[inline]
 pub fn pack_trigram_lower(a: u8, b: u8, c: u8) -> u32 {
-    pack_trigram(fold_ascii_lower(a), fold_ascii_lower(b), fold_ascii_lower(c))
+    pack_trigram(
+        fold_ascii_lower(a),
+        fold_ascii_lower(b),
+        fold_ascii_lower(c),
+    )
 }
 
 /// Boolean plan over packed trigrams used to narrow candidate documents before
