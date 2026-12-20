@@ -34,6 +34,21 @@
 - **`scripts/install.ps1`**: Strict PS 5.1+/7+ installer & updater with SHA-256 enforcement, single-UAC-prompt elevated stop→`msiexec`→start with `try`/`finally` restart, and same-volume portable extraction without wiping pre-existing user data.
 - **`.github/workflows/probes.yml`**: `permissions: contents: read`, builds Linux + Windows probes and bundles exact `C:\lode-probes\` layout + NUL-safe `SHA256SUMS.txt` into `lode-probes` artifact zip.
 
+### M8 — Opt-In Network Folders & Portable Mode Parity
+- **`crates/lode-fallback/src/network.rs`**: `NetworkFolderConfig`, `NetworkFolderState`, deterministic `NetworkRescanScheduler` (exponential backoff, clamping on `add_folder` & `from_states`), `NetworkPathProbe`, `MockNetworkProbe`, `FsNetworkProbe` (timeout-bounded with per-path dedup + `MAX_INFLIGHT_NETWORK_PROBES=8` cap to avoid unbounded detached threads on hung mounts), `is_unc_path`, and `walk_network_folder` (`SourceKind::Network`).
+- **`crates/lode-core/src/fs_util.rs`**: Added Windows `FILE_ATTRIBUTE_REPARSE_POINT` check to `ensure_private_dir` so junctions/symlinks are refused on Windows too.
+- **`crates/lode-engine/src/mode.rs`**: `OperatingMode`, `ModeCapabilities`, `default_user_index_dir`, `detect_operating_mode` (symlink-safe `.lode-portable` check), and `validate_portable_path` (rejects empty paths, `..`, intermediate/leaf symlinks, and escapes outside `portable_root`).
+- **`crates/lode-engine/src/network.rs` & `lib.rs`**:
+  - `Engine::{add_network_folder, remove_network_folder, network_folders, rescan_network_folder, rescan_due_network_folders}` with stable `SourceId` indices, cached plain-text & structured doc extraction, directory IO-failure/empty-walk offline protection (preserving prior cached docs), and pause-aware `last_updated_ms`/`stale` handling.
+  - `Engine::search` non-stalling guard: returns `None` on `text_cache` miss for ALL `SourceKind::Wsl | SourceKind::Network` docs (even before marked stale).
+  - Portable confinement enforced in `open_or_create`, `compact`, and `save` (including `content/` subdir) and rejecting `OperatingMode::Portable` with `portable_root: None`; `symlink_metadata` check on `lode_commit.json`.
+  - Backward-compatible `#[serde(default)] network_folders` in `CommitManifest` (`COMMIT_MANIFEST_VERSION = 1`).
+- **`crates/lode-cli/src/main.rs`**: Global `--portable` / `--portable-dir` flags, optional `--index-dir` in portable mode across `index`/`search`/`status`/`compact`/`purge`/`network`, mode/limitations/network display in `status`, and `lode network {add,remove,rescan,list}` with `--json`.
+- **Integration tests**: `crates/lode-engine/tests/m8_network_and_portable.rs` (2 tests) + `cli_portable_mode_and_network_commands` in `crates/lode-cli/tests/cli_integration.rs`.
+- **Verification (M8 after independent security review fixes)**: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` **263 passed, 0 failed**, `cargo check --target x86_64-pc-windows-msvc --workspace` clean, `cargo clippy --target x86_64-pc-windows-msvc -p lode-core -p lode-fallback -p lode-engine -p lode-cli -- -D warnings` clean.
+- **Untested on real Windows**: Real UNC SMB shares disconnecting/reconnecting, non-admin portable run from a USB/folder with zero writes outside it, and Windows directory junction handling in `mode.rs` / `ensure_private_dir`.
+- **Deferred from M8 review**: Skipping re-extraction of unchanged `(size, mtime_ms)` files on scheduled network rescans; `--probe-timeout-ms` CLI flag & skipping no-op `save()` on `network remove`/`rescan`; `is_stale`/`source_kind` badges in non-JSON `lode search` output; checking `mode.rs` for `FILE_ATTRIBUTE_REPARSE_POINT` on Windows.
+
 ### M7 — Native WSL2 Helper (`lode-wsl-helper`) & Windows Bridge
 - **`crates/lode-ipc/src/wsl.rs`**: Framed WSL wire protocol (`MSG_WSL_HELLO=20`, `MSG_WSL_AUTH_RESULT=21`, `MSG_WSL_HELPER_MSG=22`, `MSG_WSL_BRIDGE_CMD=23`, `MSG_WSL_RAW_DOC=24`), strict size/count caps, `constant_time_eq`, `validate_distro_name`, `validate_linux_path` (rejecting `.`/`..` traversal & control chars), `validate_token`, and zero-base64 binary `WslRawDocument` framing.
 - **`crates/lode-wsl-helper/`** (Linux binary + non-Linux stub so `x86_64-pc-windows-msvc` stays green):
@@ -96,7 +111,9 @@
 ---
 
 ## Next
-- **M8**: Opt-in network folders (`lode-fallback` scheduler + disconnect backoff) & portable mode parity (`lode-engine` mode detection + `lode-cli`).
+- **M10**: Reproducible benchmark suite (`crates/lode-bench` + Criterion micro-benchmarks + `.github/workflows/bench.yml`) — deterministic 1M-name & 10 GB mixed-content generators, parity checks, JSON + Markdown reporting.
+- **M11 (non-GUI prep)**: `packaging/wix/Package.wxs`, `.github/workflows/release.yml`, `README.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`.
+- **M9 (gated)**: Windows GUI & tray UX remains gated on real-Windows M5 shootout results (`win32-d2d` vs `egui` vs `iced` and process model).
 - **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 
 ## Open Risks (Unresolved Until Real Windows Testing)

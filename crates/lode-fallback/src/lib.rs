@@ -1,4 +1,5 @@
 pub mod exclusions;
+pub mod network;
 pub mod watcher;
 
 use std::fs::{self, File};
@@ -8,6 +9,10 @@ use std::time::UNIX_EPOCH;
 
 pub use exclusions::{ExcludeScope, ExclusionRule, ExclusionRules};
 use lode_core::{LodeError, Result, SkipReason, SkippedEntry, SourceId, SourceKind, VolumeRecord};
+pub use network::{
+    FsNetworkProbe, MockNetworkProbe, NetworkFolderConfig, NetworkFolderState, NetworkPathProbe,
+    NetworkRescanScheduler, is_unc_path, walk_network_folder,
+};
 pub use watcher::NotifyWatcher;
 
 /// Maximum bytes read when checking for NUL bytes to classify a file as binary.

@@ -1,5 +1,7 @@
 //! Search and indexing coordinator for Lode.
 
+pub mod mode;
+pub mod network;
 pub mod ntfs;
 pub mod sandbox;
 pub mod wsl;
@@ -20,7 +22,7 @@ use lode_core::{
     AclChecker, AllowAllAclChecker, AlwaysAcPowerMonitor, CatchUpResult, ChangeEvent, Checkpoint,
     ContentHit, DocId, ExtractedDocument, LodeError, ParserLimits, ParserSandbox, PowerMonitor,
     PowerStatus, Result, SearchResponse, SkipReason, SkippedEntry, SourceId, SourceKind,
-    VolumeSource, atomic_write_file, ensure_private_dir,
+    VolumeRecord, VolumeSource, atomic_write_file, ensure_private_dir,
 };
 use lode_extractors::{ExtractorRegistry, is_structured_doc_ext};
 use lode_fallback::{
@@ -32,6 +34,15 @@ use lode_query::{QueryOptions, QueryTerm, build_query_plan, parse_query};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use lode_fallback::{
+    FsNetworkProbe, MockNetworkProbe, NetworkFolderConfig, NetworkFolderState, NetworkPathProbe,
+    NetworkRescanScheduler, is_unc_path,
+};
+pub use mode::{
+    ModeCapabilities, OperatingMode, PORTABLE_MARKER_FILE, detect_operating_mode,
+    validate_portable_path,
+};
+pub use network::NetworkScanOutcome;
 #[cfg(windows)]
 pub use ntfs::connect_ntfs_pipe;
 pub use ntfs::{CatchUpOutcome, StreamNtfsSource, VolumeIndexSummary};
@@ -119,6 +130,9 @@ pub struct EngineConfig {
     pub exclusions: ExclusionRules,
     pub max_text_bytes: u64,
     pub battery_pause_percent: u8,
+    pub mode: OperatingMode,
+    pub portable_root: Option<PathBuf>,
+    pub limitations: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -128,6 +142,9 @@ impl Default for EngineConfig {
             exclusions: ExclusionRules::default_desktop(),
             max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
             battery_pause_percent: 30,
+            mode: OperatingMode::Full,
+            portable_root: None,
+            limitations: Vec::new(),
         }
     }
 }
@@ -187,6 +204,9 @@ pub struct EngineStatus {
     pub skipped_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<SkippedEntry>>,
+    pub mode: OperatingMode,
+    pub limitations: Vec<String>,
+    pub network_folders: Vec<NetworkFolderState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +234,8 @@ struct CommitManifest {
     roots: Vec<PathBuf>,
     #[serde(default)]
     exclusions: Vec<PersistedRule>,
+    #[serde(default)]
+    network_folders: Vec<NetworkFolderState>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -282,6 +304,7 @@ pub struct Engine {
     parser_limits: ParserLimits,
     roots: Vec<PathBuf>,
     checkpoints: Vec<Checkpoint>,
+    network_scheduler: NetworkRescanScheduler,
     skip_ledger: Vec<SkippedEntry>,
     total_skipped: usize,
     commit_gen: u64,
@@ -329,6 +352,7 @@ impl Engine {
             parser_limits: ParserLimits::default(),
             roots: Vec::new(),
             checkpoints: Vec::new(),
+            network_scheduler: NetworkRescanScheduler::new(),
             skip_ledger: Vec::new(),
             total_skipped: 0,
             commit_gen: 0,
@@ -343,11 +367,23 @@ impl Engine {
     /// (preferring atomic `lode_commit.json`, falling back to legacy `name.idx`),
     /// otherwise creates a fresh empty engine configured to save there.
     pub fn open_or_create(mut config: EngineConfig) -> Result<Self> {
+        if config.mode == OperatingMode::Portable && config.portable_root.is_none() {
+            return Err(LodeError::Other(
+                "portable mode requires portable_root to be configured".into(),
+            ));
+        }
+        if let Some(ref portable_root) = config.portable_root {
+            let _ = validate_portable_path(portable_root, portable_root)?;
+            if let Some(ref dir) = config.index_dir {
+                let confined = validate_portable_path(portable_root, dir)?;
+                config.index_dir = Some(confined);
+            }
+        }
         let Some(ref dir) = config.index_dir else {
             return Ok(Self::with_config(config));
         };
         let commit_path = dir.join(COMMIT_MANIFEST_FILE);
-        if commit_path.exists() {
+        if fs::symlink_metadata(&commit_path).is_ok() {
             let bytes = read_regular_bounded(&commit_path, MAX_COMMIT_BYTES)?;
             let commit: CommitManifest = serde_json::from_slice(&bytes).map_err(|e| {
                 LodeError::IndexCorrupt(format!("corrupt {COMMIT_MANIFEST_FILE}: {e}"))
@@ -431,6 +467,7 @@ impl Engine {
                 .commit_gen
                 .checked_add(1)
                 .ok_or_else(|| LodeError::IndexCorrupt("commit_gen exhausted".into()))?;
+            let network_scheduler = NetworkRescanScheduler::from_states(commit.network_folders);
 
             let extractors = Arc::new(ExtractorRegistry::with_defaults());
             let sandbox: Arc<dyn ParserSandbox> =
@@ -444,6 +481,7 @@ impl Engine {
                 parser_limits: ParserLimits::default(),
                 roots: commit.roots,
                 checkpoints,
+                network_scheduler,
                 skip_ledger: Vec::new(),
                 total_skipped: 0,
                 commit_gen: next_commit_gen,
@@ -515,6 +553,7 @@ impl Engine {
             parser_limits: ParserLimits::default(),
             roots,
             checkpoints,
+            network_scheduler: NetworkRescanScheduler::new(),
             skip_ledger: Vec::new(),
             total_skipped: 0,
             commit_gen: 0,
@@ -624,56 +663,37 @@ impl Engine {
             .map(SourceId)
     }
 
-    pub fn index_folder(&mut self, root: &Path) -> Result<IndexSummary> {
-        let t0 = Instant::now();
-        let (source_id, is_reindex) = match self.find_existing_root(root) {
-            Some(id) => (id, true),
-            None => {
-                let id =
-                    SourceId(u16::try_from(self.roots.len()).map_err(|_| {
-                        LodeError::Other("too many indexed roots (max 65535)".into())
-                    })?);
-                (id, false)
-            }
-        };
-        let walk = walk_folder_with_exclusions(
-            root,
-            source_id,
-            SourceKind::Folder,
-            &self.config.exclusions,
-        )?;
-        // Only register root after walk succeeds so failed scans never pollute commit manifest.
-        if !is_reindex {
-            self.roots.push(root.to_path_buf());
+    pub(crate) fn tombstone_missing_source_paths(
+        &mut self,
+        source_id: SourceId,
+        records: &[VolumeRecord],
+    ) {
+        let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(records.len());
+        for rec in records {
+            seen_paths.insert(rec.path.clone());
         }
-        let skip_start = self.total_skipped;
-        for entry in walk.skipped {
-            self.record_skip(entry);
-        }
-
-        // If re-indexing an existing root, tombstone previously indexed records
-        // that disappeared so DocIds never stay stale.
-        let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(walk.records.len());
-        if is_reindex {
-            for rec in &walk.records {
-                seen_paths.insert(rec.path.clone());
-            }
-            for (old_id, old_path) in self.names.source_doc_ids(source_id) {
-                if !seen_paths.contains(&old_path) {
-                    let removed = self.names.remove_path(source_id, &old_path);
-                    self.contents.remove_doc(old_id);
-                    self.text_cache.remove(old_id);
-                    self.contents.remove_docs(&removed);
-                    for &rid in &removed {
-                        self.text_cache.remove(rid);
-                    }
+        for (old_id, old_path) in self.names.source_doc_ids(source_id) {
+            if !seen_paths.contains(&old_path) {
+                let removed = self.names.remove_path(source_id, &old_path);
+                self.contents.remove_doc(old_id);
+                self.text_cache.remove(old_id);
+                self.contents.remove_docs(&removed);
+                for &rid in &removed {
+                    self.text_cache.remove(rid);
                 }
             }
         }
+    }
 
+    pub(crate) fn index_walk_records(
+        &mut self,
+        source_id: SourceId,
+        records: &[VolumeRecord],
+        cache_all_docs: bool,
+    ) -> (usize, bool) {
         let mut content_docs = 0usize;
         let mut paused = false;
-        for rec in &walk.records {
+        for rec in records {
             if rec.is_dir || rec.is_reparse {
                 self.names.upsert_record(rec);
                 continue;
@@ -722,11 +742,48 @@ impl Engine {
                 }
             };
             self.contents.index_text(doc_id, &doc.text);
-            if is_structured_doc_ext(&ext) || !doc.spans.is_empty() {
+            if cache_all_docs || is_structured_doc_ext(&ext) || !doc.spans.is_empty() {
                 self.text_cache.insert_document(doc_id, &doc);
             }
             content_docs += 1;
         }
+        (content_docs, paused)
+    }
+
+    pub fn index_folder(&mut self, root: &Path) -> Result<IndexSummary> {
+        let t0 = Instant::now();
+        let (source_id, is_reindex) = match self.find_existing_root(root) {
+            Some(id) => (id, true),
+            None => {
+                let id =
+                    SourceId(u16::try_from(self.roots.len()).map_err(|_| {
+                        LodeError::Other("too many indexed roots (max 65535)".into())
+                    })?);
+                (id, false)
+            }
+        };
+        let walk = walk_folder_with_exclusions(
+            root,
+            source_id,
+            SourceKind::Folder,
+            &self.config.exclusions,
+        )?;
+        // Only register root after walk succeeds so failed scans never pollute commit manifest.
+        if !is_reindex {
+            self.roots.push(root.to_path_buf());
+        }
+        let skip_start = self.total_skipped;
+        for entry in walk.skipped {
+            self.record_skip(entry);
+        }
+
+        // If re-indexing an existing root, tombstone previously indexed records
+        // that disappeared so DocIds never stay stale.
+        if is_reindex {
+            self.tombstone_missing_source_paths(source_id, &walk.records);
+        }
+
+        let (content_docs, paused) = self.index_walk_records(source_id, &walk.records, false);
 
         Ok(IndexSummary {
             root: root.to_path_buf(),
@@ -1133,14 +1190,31 @@ impl Engine {
         }
     }
 
-    /// Manually trigger LSM compaction of the content index in `config.index_dir`.
-    pub fn compact(&mut self) -> Result<bool> {
-        let dir = self
+    fn resolve_confined_index_dir(&self, op: &str) -> Result<PathBuf> {
+        let raw_dir = self
             .config
             .index_dir
             .clone()
-            .ok_or_else(|| LodeError::Other("no index_dir configured for compact()".into()))?;
+            .ok_or_else(|| LodeError::Other(format!("no index_dir configured for {op}")))?;
+        if self.config.mode == OperatingMode::Portable && self.config.portable_root.is_none() {
+            return Err(LodeError::Other(format!(
+                "portable mode requires portable_root for {op}"
+            )));
+        }
+        if let Some(ref portable_root) = self.config.portable_root {
+            validate_portable_path(portable_root, &raw_dir)
+        } else {
+            Ok(raw_dir)
+        }
+    }
+
+    /// Manually trigger LSM compaction of the content index in `config.index_dir`.
+    pub fn compact(&mut self) -> Result<bool> {
+        let dir = self.resolve_confined_index_dir("compact()")?;
         let content_dir = dir.join(CONTENT_DIR);
+        if let Some(ref portable_root) = self.config.portable_root {
+            let _ = validate_portable_path(portable_root, &content_dir)?;
+        }
         ensure_private_dir(&content_dir)?;
         self.contents.compact(&content_dir)
     }
@@ -1148,13 +1222,12 @@ impl Engine {
     /// Atomically persists content and versioned name snapshot, then commits
     /// both together via a single atomic rename of `lode_commit.json`.
     pub fn save(&mut self) -> Result<()> {
-        let dir = self
-            .config
-            .index_dir
-            .clone()
-            .ok_or_else(|| LodeError::Other("no index_dir configured for save()".into()))?;
+        let dir = self.resolve_confined_index_dir("save()")?;
         ensure_private_dir(&dir)?;
         let content_dir = dir.join(CONTENT_DIR);
+        if let Some(ref portable_root) = self.config.portable_root {
+            let _ = validate_portable_path(portable_root, &content_dir)?;
+        }
         ensure_private_dir(&content_dir)?;
 
         self.contents.flush(&content_dir)?;
@@ -1196,6 +1269,7 @@ impl Engine {
             cache_file: cache_file.clone(),
             roots: self.roots.clone(),
             exclusions,
+            network_folders: self.network_scheduler.states().to_vec(),
         };
         let encoded = serde_json::to_vec_pretty(&commit)
             .map_err(|e| LodeError::Other(format!("failed to serialize commit manifest: {e}")))?;
@@ -1381,6 +1455,9 @@ impl Engine {
             content_segments: self.contents.segment_count(),
             skipped_count: self.total_skipped,
             skipped: include_skipped.then(|| self.skip_ledger.clone()),
+            mode: self.config.mode,
+            limitations: self.config.limitations.clone(),
+            network_folders: self.network_scheduler.states().to_vec(),
         }
     }
 
@@ -1574,7 +1651,7 @@ impl Engine {
                 let matches = match self.text_cache.get_document(doc_id, max_decompressed) {
                     Ok(Some(doc)) => matcher.verify_document(&doc, max_matches),
                     Ok(None) => {
-                        if meta.source_kind == SourceKind::Wsl {
+                        if matches!(meta.source_kind, SourceKind::Wsl | SourceKind::Network) {
                             return None;
                         }
                         let doc = self.extract_file_document(&meta.path, &meta.ext).ok()?;

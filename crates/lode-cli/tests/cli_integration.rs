@@ -258,3 +258,140 @@ fn cli_reports_invalid_regex_and_missing_root_with_nonzero_exit() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn cli_portable_mode_and_network_commands() {
+    let tmp = tempdir().unwrap();
+    let portable_dir = tmp.path().join("portable_lode");
+    let share_dir = tmp.path().join("mock_share");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&portable_dir).unwrap();
+    fs::create_dir_all(&share_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(share_dir.join("policy.txt"), "remote_cli_needle_77\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lode");
+
+    // Portable mode refuses --index-dir outside portable root
+    let escaped = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "status",
+            "--index-dir",
+            outside_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!escaped.status.success());
+
+    // Opt-in network add in portable mode stores index inside portable_dir/data/indexes
+    let add = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "network",
+            "add",
+            "--path",
+            share_dir.to_str().unwrap(),
+            "--interval-secs",
+            "120",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let add_val: serde_json::Value = serde_json::from_slice(&add.stdout).unwrap();
+    assert_eq!(add_val["status"], "updated");
+    assert!(
+        portable_dir
+            .join("data")
+            .join("indexes")
+            .join("lode_commit.json")
+            .is_file()
+    );
+    assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+
+    // Status reports portable mode, limitations, and network folder
+    let status = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_val["mode"], "portable");
+    assert!(!status_val["limitations"].as_array().unwrap().is_empty());
+    assert_eq!(status_val["network_folders"].as_array().unwrap().len(), 1);
+
+    // Search finds network content
+    let search = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "search",
+            "remote_cli_needle_77 source:net",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search.status.success());
+    let resp: SearchResponse = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(resp.content_total, 1);
+
+    // List, rescan offline after deleting share, and remove
+    let list = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "network",
+            "list",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let list_val: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_val.as_array().unwrap().len(), 1);
+
+    fs::remove_dir_all(&share_dir).unwrap();
+    let rescan = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "network",
+            "rescan",
+            "--path",
+            share_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rescan.status.success());
+    let rescan_val: serde_json::Value = serde_json::from_slice(&rescan.stdout).unwrap();
+    assert_eq!(rescan_val[0]["status"], "offline");
+
+    let rm = Command::new(bin)
+        .args([
+            "--portable-dir",
+            portable_dir.to_str().unwrap(),
+            "network",
+            "remove",
+            "--path",
+            share_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+    let rm_val: serde_json::Value = serde_json::from_slice(&rm.stdout).unwrap();
+    assert_eq!(rm_val["removed"], true);
+}

@@ -10,6 +10,7 @@ description = "Portable folder walker and binary-file detector for Lode"
 globset = { workspace = true }
 lode-core = { workspace = true }
 notify = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

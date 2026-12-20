@@ -738,6 +738,7 @@ dependencies = [
  "globset",
  "lode-core",
  "notify",
+ "serde",
  "tempfile",
 ]
 

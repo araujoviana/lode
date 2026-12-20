@@ -39,6 +39,24 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(LodeError::Other(format!(
+                    "refusing symlink or junction directory: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(LodeError::Other(format!(
+                    "expected directory, found file: {}",
+                    path.display()
+                )));
+            }
+            return Ok(());
+        }
         fs::create_dir_all(path)?;
     }
     Ok(())
