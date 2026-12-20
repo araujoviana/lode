@@ -252,8 +252,9 @@ fn purge_removes_only_known_index_artifacts() {
     engine.save().unwrap();
     drop(engine);
 
-    assert!(idx_dir.path().join("name.idx").exists());
+    assert!(idx_dir.path().join("lode_commit.json").exists());
     Engine::purge_index_dir(idx_dir.path()).unwrap();
+    assert!(!idx_dir.path().join("lode_commit.json").exists());
     assert!(!idx_dir.path().join("name.idx").exists());
     assert!(!idx_dir.path().join("roots.json").exists());
     assert!(!idx_dir.path().join("content").exists());

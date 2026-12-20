@@ -126,19 +126,15 @@ fn brute_force_oracle_matches_engine_on_all_queries() {
 
     let mut engine = Engine::new();
     let summary = engine.index_folder(root).unwrap();
-    assert_eq!(summary.files_indexed_content, 9);
+    // M3 decodes `bad_utf8.txt` (`FF FE` UTF-16LE BOM) and Windows-1252/Shift_JIS via `encoding_rs`,
+    // so only `binary.bin` is skipped.
+    assert_eq!(summary.files_indexed_content, 10);
 
     let status = engine.status(true);
     let skipped = status.skipped.unwrap();
     assert!(
         skipped.iter().any(|s| s.reason == SkipReason::BinaryFile),
         "binary file should be logged in skip ledger"
-    );
-    assert!(
-        skipped
-            .iter()
-            .any(|s| s.reason == SkipReason::UnsupportedFormat),
-        "invalid utf8 file should be logged in skip ledger"
     );
 
     let all_paths = collect_all_paths(root);

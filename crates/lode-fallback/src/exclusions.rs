@@ -44,6 +44,13 @@ impl Default for ExclusionRules {
 }
 
 impl ExclusionRules {
+    /// Returns the configured exclusion rules in insertion order.
+    pub fn rules(&self) -> &[ExclusionRule] {
+        &self.rules
+    }
+}
+
+impl ExclusionRules {
     /// Creates an empty rule set that matches nothing.
     pub fn empty() -> Self {
         Self {

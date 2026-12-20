@@ -139,7 +139,7 @@ fn cli_index_persisted_search_status_and_purge_lifecycle() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(idx_dir.path().join("name.idx").exists());
+    assert!(idx_dir.path().join("lode_commit.json").exists());
 
     let out = Command::new(bin)
         .args([
@@ -152,6 +152,78 @@ fn cli_index_persisted_search_status_and_purge_lifecycle() {
         .unwrap();
     assert!(out.status.success());
     assert!(!idx_dir.path().join("name.idx").exists());
+    assert!(!idx_dir.path().join("lode_commit.json").exists());
+}
+
+#[test]
+fn cli_compact_and_or_size_queries() {
+    let corpus = tempdir().unwrap();
+    let idx_dir = tempdir().unwrap();
+    fs::write(corpus.path().join("one.txt"), "alpha_cli_tok\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lode");
+    assert!(
+        Command::new(bin)
+            .args([
+                "index",
+                "--root",
+                corpus.path().to_str().unwrap(),
+                "--index-dir",
+                idx_dir.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    fs::write(
+        corpus.path().join("two.txt"),
+        format!("beta_cli_tok\n{}", "z".repeat(400)),
+    )
+    .unwrap();
+    assert!(
+        Command::new(bin)
+            .args([
+                "index",
+                "--root",
+                corpus.path().to_str().unwrap(),
+                "--index-dir",
+                idx_dir.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let out = Command::new(bin)
+        .args([
+            "compact",
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["content_segments"], 1);
+
+    let out = Command::new(bin)
+        .args([
+            "search",
+            "alpha_cli_tok OR beta_cli_tok size:>200",
+            "--index-dir",
+            idx_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let resp: SearchResponse = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp.content_total, 1);
+    assert!(resp.content_hits[0].path.ends_with("two.txt"));
 }
 
 #[test]

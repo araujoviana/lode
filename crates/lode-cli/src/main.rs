@@ -23,7 +23,7 @@ enum Command {
         /// Directory where index files are saved.
         #[arg(long = "index-dir")]
         index_dir: PathBuf,
-        /// Additional exclusion glob(s) (excluded from both name and content).
+        /// Additional exclusion glob(s) (excluded from both name and content; persisted).
         #[arg(long = "exclude")]
         excludes: Vec<String>,
         /// Emit machine-readable JSON output.
@@ -32,7 +32,7 @@ enum Command {
     },
     /// Search file names and contents (from a persisted `--index-dir` or `--root`).
     Search {
-        /// Plain-text or filter query (e.g. `ext:rs invoice -draft`).
+        /// Plain-text or filter query (e.g. `ext:rs size:>1kb invoice OR report -draft`).
         query: String,
         /// Folder to index ad-hoc (or add/reconcile into `--index-dir`).
         #[arg(long)]
@@ -67,6 +67,15 @@ enum Command {
         /// Include the full skip ledger (with reasons).
         #[arg(long)]
         skipped: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compact persisted content segments into a single segment (dropping tombstones).
+    Compact {
+        /// Persisted index directory.
+        #[arg(long = "index-dir")]
+        index_dir: PathBuf,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -233,6 +242,32 @@ fn run(cli: Cli) -> lode_core::Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Command::Compact { index_dir, json } => {
+            let mut engine = Engine::open_or_create(EngineConfig {
+                index_dir: Some(index_dir.clone()),
+                ..EngineConfig::default()
+            })?;
+            let compacted = engine.compact()?;
+            let status = engine.status(false);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "compacted": compacted,
+                        "content_segments": status.content_segments,
+                        "content_docs": status.content_docs,
+                    }))
+                    .map_err(|e| LodeError::Other(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Compacted={compacted} ({} segment(s), {} content doc(s)) in {}",
+                    status.content_segments,
+                    status.content_docs,
+                    index_dir.display()
+                );
             }
         }
         Command::Purge { index_dir, yes } => {

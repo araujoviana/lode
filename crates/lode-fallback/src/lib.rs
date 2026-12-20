@@ -52,6 +52,54 @@ fn read_binary_probe(f: &mut File) -> std::io::Result<bool> {
     Ok(is_likely_binary(&buf[..filled]))
 }
 
+/// Safely reads raw bytes of a regular file with reparse/FIFO rejection and a
+/// hard TOCTOU byte cap (no binary NUL rejection, suitable for multi-encoding
+/// UTF-16 or document extractors).
+pub fn read_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, (SkipReason, Option<String>)> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        let reason = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            SkipReason::PermissionDenied
+        } else {
+            SkipReason::IoError
+        };
+        (reason, Some(e.to_string()))
+    })?;
+    if is_reparse_point(&meta) {
+        return Err((SkipReason::SymlinkOrJunction, None));
+    }
+    if !meta.file_type().is_file() {
+        return Err((
+            SkipReason::UnsupportedFormat,
+            Some("not a regular file".into()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err((
+            SkipReason::TooLarge,
+            Some(format!("{} bytes > {} max", meta.len(), max_bytes)),
+        ));
+    }
+    let file = File::open(path).map_err(|e| {
+        let reason = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            SkipReason::PermissionDenied
+        } else {
+            SkipReason::IoError
+        };
+        (reason, Some(e.to_string()))
+    })?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| (SkipReason::IoError, Some(e.to_string())))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err((SkipReason::TooLarge, Some(format!("> {max_bytes} bytes"))));
+    }
+    Ok(bytes)
+}
+
 /// Safely reads a UTF-8 text file with reparse rejection, early binary probe,
 /// and a hard TOCTOU byte cap.
 pub fn read_text_bounded(

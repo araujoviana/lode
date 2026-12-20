@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,12 +10,13 @@ use std::time::Instant;
 
 use lode_content_index::{CandidateSet, ContentIndex, ContentMatcher, ContentTerm};
 use lode_core::{
-    AlwaysAcPowerMonitor, ChangeEvent, Checkpoint, ContentHit, DocId, LodeError, PowerMonitor,
-    PowerStatus, Result, SearchResponse, SkipReason, SkippedEntry, SourceId, SourceKind,
-    atomic_write_file, ensure_private_dir,
+    AlwaysAcPowerMonitor, ChangeEvent, Checkpoint, ContentHit, DocId, LodeError, ParserLimits,
+    PowerMonitor, PowerStatus, Result, SearchResponse, SkipReason, SkippedEntry, SourceId,
+    SourceKind, atomic_write_file, ensure_private_dir,
 };
+use lode_extractors::ExtractorRegistry;
 use lode_fallback::{
-    DEFAULT_MAX_TEXT_BYTES, ExcludeScope, ExclusionRules, read_text_bounded,
+    DEFAULT_MAX_TEXT_BYTES, ExcludeScope, ExclusionRules, read_bytes_bounded,
     walk_folder_with_exclusions,
 };
 use lode_name_index::{NameIndex, NameQuery, NameTerm};
@@ -22,9 +24,13 @@ use lode_query::{QueryOptions, QueryTerm, build_query_plan, parse_query};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-const NAME_SNAPSHOT_FILE: &str = "name.idx";
-const ROOTS_FILE: &str = "roots.json";
+const COMMIT_MANIFEST_FILE: &str = "lode_commit.json";
+const COMMIT_MANIFEST_VERSION: u32 = 1;
+const LEGACY_NAME_SNAPSHOT_FILE: &str = "name.idx";
+const LEGACY_ROOTS_FILE: &str = "roots.json";
 const CONTENT_DIR: &str = "content";
+const MAX_SKIP_LEDGER_ENTRIES: usize = 10_000;
+const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn is_strict_seg_dir(name: &str) -> bool {
     name.strip_prefix("seg_")
@@ -37,6 +43,40 @@ fn is_strict_tomb_file(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".roar"))
         .and_then(|s| s.parse::<u64>().ok())
         .is_some_and(|g| format!("tombstones_{g}.roar") == name)
+}
+
+fn is_strict_name_snapshot(name: &str) -> bool {
+    name.strip_prefix("name_")
+        .and_then(|s| s.strip_suffix(".idx"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|g| format!("name_{g}.idx") == name)
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(LodeError::IndexCorrupt(format!(
+            "expected regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(LodeError::IndexCorrupt(format!(
+            "file too large ({} > {max_bytes}): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(LodeError::IndexCorrupt(format!(
+            "file exceeded {max_bytes} bytes while reading: {}",
+            path.display()
+        )));
+    }
+    Ok(buf)
 }
 
 /// Configuration for [`Engine`].
@@ -116,8 +156,33 @@ pub struct EngineStatus {
     pub skipped: Option<Vec<SkippedEntry>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedScope {
+    All,
+    ContentOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRule {
+    pattern: String,
+    scope: PersistedScope,
+}
+
+/// Single top-level atomic commit manifest uniting versioned name snapshot,
+/// content directory reference, indexed roots, and user exclusion rules.
 #[derive(Debug, Serialize, Deserialize)]
-struct RootsMeta {
+struct CommitManifest {
+    version: u32,
+    commit_gen: u64,
+    name_snapshot: String,
+    roots: Vec<PathBuf>,
+    #[serde(default)]
+    exclusions: Vec<PersistedRule>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LegacyRootsMeta {
     version: u32,
     roots: Vec<PathBuf>,
 }
@@ -137,16 +202,48 @@ impl Drop for YieldGuard {
     }
 }
 
-/// Coordinates name and content indexes, persistence, exclusions, and throttling.
+fn scope_to_wire(scope: ExcludeScope) -> PersistedScope {
+    match scope {
+        ExcludeScope::All => PersistedScope::All,
+        ExcludeScope::ContentOnly => PersistedScope::ContentOnly,
+    }
+}
+
+fn wire_to_scope(scope: PersistedScope) -> ExcludeScope {
+    match scope {
+        PersistedScope::All => ExcludeScope::All,
+        PersistedScope::ContentOnly => ExcludeScope::ContentOnly,
+    }
+}
+
+/// Coordinates name and content indexes, persistence, exclusions, extraction, and throttling.
 pub struct Engine {
     names: NameIndex,
     contents: ContentIndex,
+    extractors: Arc<ExtractorRegistry>,
     roots: Vec<PathBuf>,
     checkpoints: Vec<Checkpoint>,
     skip_ledger: Vec<SkippedEntry>,
+    total_skipped: usize,
+    commit_gen: u64,
+    deferred_cleanup: Vec<PathBuf>,
     config: EngineConfig,
     power: Arc<dyn PowerMonitor>,
     yield_flag: Arc<AtomicBool>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.deferred_cleanup.retain(|p| {
+            let Ok(meta) = fs::symlink_metadata(p) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return false;
+            }
+            fs::remove_file(p).is_err()
+        });
+    }
 }
 
 impl Default for Engine {
@@ -164,22 +261,102 @@ impl Engine {
         Self {
             names: NameIndex::new(),
             contents: ContentIndex::new(),
+            extractors: Arc::new(ExtractorRegistry::with_defaults()),
             roots: Vec::new(),
             checkpoints: Vec::new(),
             skip_ledger: Vec::new(),
+            total_skipped: 0,
+            commit_gen: 0,
+            deferred_cleanup: Vec::new(),
             config,
             power: Arc::new(AlwaysAcPowerMonitor),
             yield_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Loads an existing persisted index from `config.index_dir` if present,
+    /// Loads an existing persisted index from `config.index_dir` if present
+    /// (preferring atomic `lode_commit.json`, falling back to legacy `name.idx`),
     /// otherwise creates a fresh empty engine configured to save there.
-    pub fn open_or_create(config: EngineConfig) -> Result<Self> {
+    pub fn open_or_create(mut config: EngineConfig) -> Result<Self> {
         let Some(ref dir) = config.index_dir else {
             return Ok(Self::with_config(config));
         };
-        let name_path = dir.join(NAME_SNAPSHOT_FILE);
+        let commit_path = dir.join(COMMIT_MANIFEST_FILE);
+        if commit_path.exists() {
+            let bytes = read_regular_bounded(&commit_path, MAX_COMMIT_BYTES)?;
+            let commit: CommitManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                LodeError::IndexCorrupt(format!("corrupt {COMMIT_MANIFEST_FILE}: {e}"))
+            })?;
+            if commit.version != COMMIT_MANIFEST_VERSION {
+                return Err(LodeError::IndexCorrupt(format!(
+                    "unsupported {COMMIT_MANIFEST_FILE} version {}",
+                    commit.version
+                )));
+            }
+            if !is_strict_name_snapshot(&commit.name_snapshot)
+                && commit.name_snapshot != LEGACY_NAME_SNAPSHOT_FILE
+            {
+                return Err(LodeError::IndexCorrupt(format!(
+                    "invalid name snapshot filename in {COMMIT_MANIFEST_FILE}: {}",
+                    commit.name_snapshot
+                )));
+            }
+            let (names, checkpoints) = NameIndex::load_snapshot(&dir.join(&commit.name_snapshot))?;
+            let content_dir = dir.join(CONTENT_DIR);
+            let contents = match fs::symlink_metadata(&content_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(LodeError::IndexCorrupt(
+                            "content directory must be a regular directory".into(),
+                        ));
+                    }
+                    if content_dir.join("manifest.json").exists() {
+                        ContentIndex::open(&content_dir)?
+                    } else {
+                        ContentIndex::new()
+                    }
+                }
+                Err(_) => ContentIndex::new(),
+            };
+            // Restore persisted exclusions only if caller didn't override with custom rules beyond defaults
+            // or merge persisted rules cleanly.
+            let mut restored_rules = ExclusionRules::empty();
+            for r in &commit.exclusions {
+                restored_rules.add_rule(&r.pattern, wire_to_scope(r.scope.clone()))?;
+            }
+            for r in config.exclusions.rules() {
+                let already = restored_rules
+                    .rules()
+                    .iter()
+                    .any(|pr| pr.pattern == r.pattern && pr.scope == r.scope);
+                if !already {
+                    restored_rules.add_rule(&r.pattern, r.scope)?;
+                }
+            }
+            config.exclusions = restored_rules;
+            let next_commit_gen = commit
+                .commit_gen
+                .checked_add(1)
+                .ok_or_else(|| LodeError::IndexCorrupt("commit_gen exhausted".into()))?;
+
+            return Ok(Self {
+                names,
+                contents,
+                extractors: Arc::new(ExtractorRegistry::with_defaults()),
+                roots: commit.roots,
+                checkpoints,
+                skip_ledger: Vec::new(),
+                total_skipped: 0,
+                commit_gen: next_commit_gen,
+                deferred_cleanup: Vec::new(),
+                config,
+                power: Arc::new(AlwaysAcPowerMonitor),
+                yield_flag: Arc::new(AtomicBool::new(false)),
+            });
+        }
+
+        // Legacy M2 layout fallback (`name.idx` + optional `roots.json`).
+        let name_path = dir.join(LEGACY_NAME_SNAPSHOT_FILE);
         if !name_path.exists() {
             return Ok(Self::with_config(config));
         }
@@ -191,10 +368,10 @@ impl Engine {
         } else {
             ContentIndex::new()
         };
-        let roots_path = dir.join(ROOTS_FILE);
+        let roots_path = dir.join(LEGACY_ROOTS_FILE);
         let roots = if roots_path.exists() {
-            let bytes = fs::read(&roots_path)?;
-            let meta: RootsMeta = serde_json::from_slice(&bytes)
+            let bytes = read_regular_bounded(&roots_path, MAX_COMMIT_BYTES)?;
+            let meta: LegacyRootsMeta = serde_json::from_slice(&bytes)
                 .map_err(|e| LodeError::IndexCorrupt(format!("roots.json: {e}")))?;
             if meta.version != 1 {
                 return Err(LodeError::IndexCorrupt(format!(
@@ -210,9 +387,13 @@ impl Engine {
         Ok(Self {
             names,
             contents,
+            extractors: Arc::new(ExtractorRegistry::with_defaults()),
             roots,
             checkpoints,
             skip_ledger: Vec::new(),
+            total_skipped: 0,
+            commit_gen: 0,
+            deferred_cleanup: Vec::new(),
             config,
             power: Arc::new(AlwaysAcPowerMonitor),
             yield_flag: Arc::new(AtomicBool::new(false)),
@@ -249,6 +430,40 @@ impl Engine {
         }
     }
 
+    fn record_skip(&mut self, entry: SkippedEntry) {
+        self.total_skipped = self.total_skipped.saturating_add(1);
+        if self.skip_ledger.len() < MAX_SKIP_LEDGER_ENTRIES {
+            self.skip_ledger.push(entry);
+        }
+    }
+
+    fn parser_limits(&self) -> ParserLimits {
+        ParserLimits {
+            max_input_bytes: self.config.max_text_bytes,
+            ..ParserLimits::default()
+        }
+    }
+
+    fn extract_file_text(
+        &self,
+        path: &Path,
+        ext: &str,
+    ) -> std::result::Result<String, (SkipReason, Option<String>)> {
+        let bytes = read_bytes_bounded(path, self.config.max_text_bytes)?;
+        let limits = self.parser_limits();
+        self.extractors
+            .extract(ext, &bytes, &limits)
+            .map(|doc| doc.text)
+            .map_err(|reason| (reason, None))
+    }
+
+    fn ext_of(path: &Path) -> String {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
     fn find_existing_root(&self, root: &Path) -> Option<SourceId> {
         self.roots
             .iter()
@@ -275,12 +490,14 @@ impl Engine {
             SourceKind::Folder,
             &self.config.exclusions,
         )?;
-        // Only register root after walk succeeds so failed scans never pollute roots.json.
+        // Only register root after walk succeeds so failed scans never pollute commit manifest.
         if !is_reindex {
             self.roots.push(root.to_path_buf());
         }
-        let skip_start = self.skip_ledger.len();
-        self.skip_ledger.extend(walk.skipped);
+        let skip_start = self.total_skipped;
+        for entry in walk.skipped {
+            self.record_skip(entry);
+        }
 
         // If re-indexing an existing root, tombstone previously indexed records
         // that disappeared so DocIds never stay stale.
@@ -314,7 +531,7 @@ impl Engine {
                 if let Some(prev) = old_id {
                     self.contents.remove_doc(prev);
                 }
-                self.skip_ledger.push(SkippedEntry {
+                self.record_skip(SkippedEntry {
                     path: rec.path.clone(),
                     reason: SkipReason::ExcludedByRule,
                     detail: Some("content excluded by rule".into()),
@@ -334,10 +551,11 @@ impl Engine {
             if let Some(prev) = old_id {
                 self.contents.remove_doc(prev);
             }
-            let text = match read_text_bounded(&rec.path, self.config.max_text_bytes) {
+            let ext = Self::ext_of(&rec.path);
+            let text = match self.extract_file_text(&rec.path, &ext) {
                 Ok(s) => s,
                 Err((reason, detail)) => {
-                    self.skip_ledger.push(SkippedEntry {
+                    self.record_skip(SkippedEntry {
                         path: rec.path.clone(),
                         reason,
                         detail,
@@ -353,7 +571,7 @@ impl Engine {
             root: root.to_path_buf(),
             total_records: walk.records.len(),
             files_indexed_content: content_docs,
-            files_skipped: self.skip_ledger.len() - skip_start,
+            files_skipped: self.total_skipped.saturating_sub(skip_start),
             paused,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         })
@@ -442,7 +660,7 @@ impl Engine {
             self.config.exclusions.match_path(path),
             Some(ExcludeScope::ContentOnly | ExcludeScope::All)
         ) {
-            self.skip_ledger.push(SkippedEntry {
+            self.record_skip(SkippedEntry {
                 path: path.to_path_buf(),
                 reason: SkipReason::ExcludedByRule,
                 detail: Some("content excluded by rule".into()),
@@ -452,13 +670,14 @@ impl Engine {
         if self.should_pause_background() {
             return false;
         }
-        match read_text_bounded(path, self.config.max_text_bytes) {
+        let ext = Self::ext_of(path);
+        match self.extract_file_text(path, &ext) {
             Ok(text) => {
                 self.contents.index_text(doc_id, &text);
                 true
             }
             Err((reason, detail)) => {
-                self.skip_ledger.push(SkippedEntry {
+                self.record_skip(SkippedEntry {
                     path: path.to_path_buf(),
                     reason,
                     detail,
@@ -468,7 +687,20 @@ impl Engine {
         }
     }
 
-    /// Atomically persists name and content indexes to `config.index_dir`.
+    /// Manually trigger LSM compaction of the content index in `config.index_dir`.
+    pub fn compact(&mut self) -> Result<bool> {
+        let dir = self
+            .config
+            .index_dir
+            .clone()
+            .ok_or_else(|| LodeError::Other("no index_dir configured for compact()".into()))?;
+        let content_dir = dir.join(CONTENT_DIR);
+        ensure_private_dir(&content_dir)?;
+        self.contents.compact(&content_dir)
+    }
+
+    /// Atomically persists content and versioned name snapshot, then commits
+    /// both together via a single atomic rename of `lode_commit.json`.
     pub fn save(&mut self) -> Result<()> {
         let dir = self
             .config
@@ -478,29 +710,82 @@ impl Engine {
         ensure_private_dir(&dir)?;
         let content_dir = dir.join(CONTENT_DIR);
         ensure_private_dir(&content_dir)?;
+
         self.contents.flush(&content_dir)?;
+        if self.contents.should_compact() {
+            let _ = self.contents.compact(&content_dir)?;
+        }
+
+        let commit_gen = self.commit_gen;
+        let next_commit_gen = commit_gen
+            .checked_add(1)
+            .ok_or_else(|| LodeError::Other("commit generation space exhausted".into()))?;
+        let name_filename = format!("name_{commit_gen}.idx");
         self.names
-            .save_snapshot(&dir.join(NAME_SNAPSHOT_FILE), &self.checkpoints)?;
-        let roots_meta = RootsMeta {
-            version: 1,
+            .save_snapshot(&dir.join(&name_filename), &self.checkpoints)?;
+
+        let exclusions = self
+            .config
+            .exclusions
+            .rules()
+            .iter()
+            .map(|r| PersistedRule {
+                pattern: r.pattern.clone(),
+                scope: scope_to_wire(r.scope),
+            })
+            .collect();
+
+        let commit = CommitManifest {
+            version: COMMIT_MANIFEST_VERSION,
+            commit_gen,
+            name_snapshot: name_filename.clone(),
             roots: self.roots.clone(),
+            exclusions,
         };
-        let encoded = serde_json::to_vec_pretty(&roots_meta)
-            .map_err(|e| LodeError::Other(format!("failed to serialize roots.json: {e}")))?;
-        use std::io::Write;
-        atomic_write_file(&dir.join(ROOTS_FILE), |f| {
+        let encoded = serde_json::to_vec_pretty(&commit)
+            .map_err(|e| LodeError::Other(format!("failed to serialize commit manifest: {e}")))?;
+        atomic_write_file(&dir.join(COMMIT_MANIFEST_FILE), |f| {
             f.write_all(&encoded)?;
             Ok(())
         })?;
+        self.commit_gen = next_commit_gen;
+
+        // Clean up superseded versioned `name_<u64>.idx` and legacy files safely.
+        let active_name = dir.join(&name_filename);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let path = entry.path();
+                if (is_strict_name_snapshot(&name)
+                    || name == LEGACY_NAME_SNAPSHOT_FILE
+                    || name == LEGACY_ROOTS_FILE)
+                    && path != active_name
+                    && !self.deferred_cleanup.contains(&path)
+                {
+                    self.deferred_cleanup.push(path);
+                }
+            }
+        }
+        self.deferred_cleanup.retain(|p| {
+            let Ok(meta) = fs::symlink_metadata(p) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return false;
+            }
+            fs::remove_file(p).is_err()
+        });
         Ok(())
     }
 
     /// Safely deletes only Lode's verified index artifacts inside `index_dir`.
-    ///
-    /// Refuses symlinks, requires evidence that `index_dir` actually holds a
-    /// Lode index (`name.idx` with `LDNM` magic or `content/manifest.json`), and
-    /// deletes only known artifact filenames inside `content/` rather than
-    /// calling `remove_dir_all` blindly.
     pub fn purge_index_dir(index_dir: &Path) -> Result<()> {
         let dir_meta = match fs::symlink_metadata(index_dir) {
             Ok(m) => m,
@@ -514,16 +799,26 @@ impl Engine {
             )));
         }
 
-        let name_path = index_dir.join(NAME_SNAPSHOT_FILE);
-        let roots_path = index_dir.join(ROOTS_FILE);
+        let commit_path = index_dir.join(COMMIT_MANIFEST_FILE);
+        let legacy_name_path = index_dir.join(LEGACY_NAME_SNAPSHOT_FILE);
+        let legacy_roots_path = index_dir.join(LEGACY_ROOTS_FILE);
         let content_dir = index_dir.join(CONTENT_DIR);
 
-        let has_name_magic = fs::symlink_metadata(&name_path)
+        let has_commit_manifest = fs::symlink_metadata(&commit_path)
             .ok()
             .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
             .and_then(|_| {
-                use std::io::Read;
-                let mut f = fs::File::open(&name_path).ok()?;
+                let bytes = read_regular_bounded(&commit_path, MAX_COMMIT_BYTES).ok()?;
+                let commit: CommitManifest = serde_json::from_slice(&bytes).ok()?;
+                Some(commit.version == COMMIT_MANIFEST_VERSION)
+            })
+            .unwrap_or(false);
+
+        let has_legacy_name_magic = fs::symlink_metadata(&legacy_name_path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .and_then(|_| {
+                let mut f = fs::File::open(&legacy_name_path).ok()?;
                 let mut magic = [0u8; 4];
                 f.read_exact(&mut magic).ok()?;
                 Some(&magic == b"LDNM")
@@ -537,21 +832,38 @@ impl Engine {
                 .ok()
                 .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
 
-        if !has_name_magic && !has_content_manifest {
+        if !has_commit_manifest && !has_legacy_name_magic && !has_content_manifest {
             return Err(LodeError::Other(format!(
                 "refusing to purge {}: no valid Lode index found",
                 index_dir.display()
             )));
         }
 
-        if has_name_magic {
-            fs::remove_file(&name_path)?;
+        if has_commit_manifest {
+            fs::remove_file(&commit_path)?;
         }
-        if let Ok(m) = fs::symlink_metadata(&roots_path)
+        if has_legacy_name_magic {
+            fs::remove_file(&legacy_name_path)?;
+        }
+        if let Ok(m) = fs::symlink_metadata(&legacy_roots_path)
             && !m.file_type().is_symlink()
             && m.file_type().is_file()
         {
-            fs::remove_file(&roots_path)?;
+            fs::remove_file(&legacy_roots_path)?;
+        }
+        // Remove versioned `name_<u64>.idx` snapshots and orphan `.lode-tmp-*` files (never symlinks).
+        for entry in fs::read_dir(index_dir)?.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if is_strict_name_snapshot(&name) || name.starts_with(".lode-tmp-") {
+                fs::remove_file(entry.path())?;
+            }
         }
         if has_content_manifest {
             for entry in fs::read_dir(&content_dir)?.flatten() {
@@ -564,7 +876,7 @@ impl Engine {
                 let fname = entry.file_name();
                 let name = fname.to_string_lossy();
                 let path = entry.path();
-                if ft.is_dir() && is_strict_seg_dir(&name) {
+                if ft.is_dir() && (is_strict_seg_dir(&name) || name.starts_with(".lode-ext-")) {
                     fs::remove_dir_all(&path)?;
                 } else if ft.is_file()
                     && (name == "manifest.json"
@@ -575,7 +887,6 @@ impl Engine {
                     fs::remove_file(&path)?;
                 }
             }
-            // Remove content_dir only if empty so unrelated user files are preserved.
             let _ = fs::remove_dir(&content_dir);
         }
         Ok(())
@@ -589,7 +900,7 @@ impl Engine {
             unique_content_trigrams: self.contents.unique_trigrams(),
             unique_name_trigrams: self.names.unique_trigrams(),
             content_segments: self.contents.segment_count(),
-            skipped_count: self.skip_ledger.len(),
+            skipped_count: self.total_skipped,
             skipped: include_skipped.then(|| self.skip_ledger.clone()),
         }
     }
@@ -607,51 +918,58 @@ impl Engine {
         )?;
 
         // 1. Name matches
-        let name_terms = parsed
-            .terms
+        let map_name_term = |t: &QueryTerm| match t {
+            QueryTerm::Literal {
+                text,
+                case_sensitive,
+                whole_word,
+            } => NameTerm::Literal {
+                text: text.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: *whole_word,
+            },
+            QueryTerm::Phrase {
+                text,
+                case_sensitive,
+            } => NameTerm::Literal {
+                text: text.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: false,
+            },
+            QueryTerm::Regex {
+                pattern,
+                case_sensitive,
+                whole_word,
+            } => NameTerm::Regex {
+                pattern: pattern.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: *whole_word,
+            },
+        };
+
+        let name_term_groups: Vec<Vec<NameTerm>> = parsed
+            .term_groups
             .iter()
-            .map(|t| match t {
-                QueryTerm::Literal {
-                    text,
-                    case_sensitive,
-                    whole_word,
-                } => NameTerm::Literal {
-                    text: text.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: *whole_word,
-                },
-                QueryTerm::Phrase {
-                    text,
-                    case_sensitive,
-                } => NameTerm::Literal {
-                    text: text.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: false,
-                },
-                QueryTerm::Regex {
-                    pattern,
-                    case_sensitive,
-                    whole_word,
-                } => NameTerm::Regex {
-                    pattern: pattern.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: *whole_word,
-                },
-            })
+            .map(|g| g.iter().map(map_name_term).collect())
             .collect();
+        let name_terms: Vec<NameTerm> = parsed.terms.iter().map(map_name_term).collect();
 
         let name_query = NameQuery {
             terms: name_terms,
+            term_groups: name_term_groups,
             excluded_terms: parsed.excluded_terms.clone(),
+            excluded_case_sensitive: parsed.case_sensitive,
             extensions: parsed.extensions.clone(),
             path_filters: parsed.path_filters.clone(),
             source_filters: parsed.source_filters.clone(),
+            size_filters: parsed.size_filters.clone(),
+            date_filters: parsed.date_filters.clone(),
             limit: opts.limit,
         };
         let (name_total, name_hits) = self.names.search(&name_query)?;
 
         // 2. Content matches (only when there are positive search terms)
-        if parsed.terms.is_empty() {
+        if parsed.term_groups.is_empty() && parsed.terms.is_empty() {
             return Ok(SearchResponse {
                 query: query.to_string(),
                 name_hits,
@@ -693,6 +1011,16 @@ impl Engine {
                 {
                     return false;
                 }
+                if !parsed.size_filters.is_empty()
+                    && !parsed.size_filters.iter().all(|f| f.matches(meta.size))
+                {
+                    return false;
+                }
+                if !parsed.date_filters.is_empty()
+                    && !parsed.date_filters.iter().all(|f| f.matches(meta.mtime_ms))
+                {
+                    return false;
+                }
                 if !path_lowers.is_empty() {
                     let full_lower = meta
                         .path
@@ -710,42 +1038,47 @@ impl Engine {
             })
             .collect();
 
-        let content_terms = parsed
-            .terms
+        let map_content_term = |t: &QueryTerm| match t {
+            QueryTerm::Literal {
+                text,
+                case_sensitive,
+                whole_word,
+            } => ContentTerm::Literal {
+                text: text.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: *whole_word,
+            },
+            QueryTerm::Phrase {
+                text,
+                case_sensitive,
+            } => ContentTerm::Literal {
+                text: text.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: false,
+            },
+            QueryTerm::Regex {
+                pattern,
+                case_sensitive,
+                whole_word,
+            } => ContentTerm::Regex {
+                pattern: pattern.clone(),
+                case_sensitive: *case_sensitive,
+                whole_word: *whole_word,
+            },
+        };
+
+        let content_term_groups: Vec<Vec<ContentTerm>> = parsed
+            .term_groups
             .iter()
-            .map(|t| match t {
-                QueryTerm::Literal {
-                    text,
-                    case_sensitive,
-                    whole_word,
-                } => ContentTerm::Literal {
-                    text: text.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: *whole_word,
-                },
-                QueryTerm::Phrase {
-                    text,
-                    case_sensitive,
-                } => ContentTerm::Literal {
-                    text: text.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: false,
-                },
-                QueryTerm::Regex {
-                    pattern,
-                    case_sensitive,
-                    whole_word,
-                } => ContentTerm::Regex {
-                    pattern: pattern.clone(),
-                    case_sensitive: *case_sensitive,
-                    whole_word: *whole_word,
-                },
-            })
+            .map(|g| g.iter().map(map_content_term).collect())
             .collect();
+        let content_terms: Vec<ContentTerm> = parsed.terms.iter().map(map_content_term).collect();
 
         let matcher = ContentMatcher {
             terms: content_terms,
+            term_groups: content_term_groups,
             excluded_terms: parsed.excluded_terms.clone(),
+            excluded_case_sensitive: parsed.case_sensitive,
         }
         .compile()?;
 
@@ -756,7 +1089,7 @@ impl Engine {
             .par_iter()
             .filter_map(|&doc_id| {
                 let meta = self.names.meta(doc_id)?;
-                let text = read_text_bounded(&meta.path, self.config.max_text_bytes).ok()?;
+                let text = self.extract_file_text(&meta.path, &meta.ext).ok()?;
                 let matches = matcher.verify_text(&text, max_matches);
                 if matches.is_empty() {
                     return None;
