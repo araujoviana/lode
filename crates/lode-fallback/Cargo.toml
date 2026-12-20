@@ -7,7 +7,9 @@ license.workspace = true
 description = "Portable folder walker and binary-file detector for Lode"
 
 [dependencies]
+globset = { workspace = true }
 lode-core = { workspace = true }
+notify = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

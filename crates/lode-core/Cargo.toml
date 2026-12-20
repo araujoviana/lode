@@ -8,6 +8,7 @@ description = "Core types, error definitions, trigram primitives, and OS-abstrac
 
 [dependencies]
 serde = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

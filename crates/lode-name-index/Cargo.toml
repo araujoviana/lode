@@ -7,7 +7,15 @@ license.workspace = true
 description = "Compact flat-arena filename index with trigram filtering and parallel short-query scan"
 
 [dependencies]
+blake3 = { workspace = true }
 lode-core = { workspace = true }
 memchr = { workspace = true }
+memmap2 = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
+roaring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

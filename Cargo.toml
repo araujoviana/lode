@@ -33,3 +33,8 @@ regex-syntax = "0.8"
 rayon = "1"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+blake3 = "1"
+memmap2 = "0.9"
+notify = "9"
+roaring = "0.12"
+globset = "0.4"

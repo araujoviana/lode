@@ -1,9 +1,16 @@
 pub mod error;
+pub mod fs_util;
+pub mod text;
 pub mod traits;
 pub mod trigram;
 pub mod types;
+pub mod varint;
 
 pub use error::{LodeError, Result};
+pub use fs_util::{atomic_write_file, ensure_private_dir};
+pub use text::{
+    REGEX_DFA_SIZE_LIMIT, REGEX_NEST_LIMIT, REGEX_SIZE_LIMIT, has_whole_word_boundary, is_word_char,
+};
 pub use traits::{
     AclChecker, AllowAllAclChecker, AlwaysAcPowerMonitor, ChangeStream, ParserSandbox,
     PowerMonitor, VolumeSource,
@@ -110,5 +117,64 @@ mod tests {
         assert!(acl.can_read_file("C:\\a.txt").unwrap());
         let pwr = AlwaysAcPowerMonitor;
         assert_eq!(pwr.status(), PowerStatus::Ac);
+    }
+
+    #[test]
+    fn varint_roundtrip_and_corruption_guards() {
+        use crate::varint::*;
+        let mut buf = Vec::new();
+        for &v in &[0u32, 1, 127, 128, 16_384, u32::MAX - 1, u32::MAX] {
+            write_varint(&mut buf, v);
+        }
+        let mut pos = 0;
+        for &v in &[0u32, 1, 127, 128, 16_384, u32::MAX - 1, u32::MAX] {
+            assert_eq!(read_varint(&buf, &mut pos), Some(v));
+        }
+        assert_eq!(pos, buf.len());
+        // Truncated varint
+        assert_eq!(read_varint(&[0x80], &mut 0), None);
+        // Overflowing 32-bit varint
+        assert_eq!(read_varint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10], &mut 0), None);
+        // Delta decode + intersect + union
+        let mut enc = Vec::new();
+        write_varint(&mut enc, 2);
+        write_varint(&mut enc, 3); // 5
+        write_varint(&mut enc, 5); // 10
+        assert_eq!(decode_postings(&enc), Some(vec![2, 5, 10]));
+        assert_eq!(
+            intersect_sorted_with_encoded(&[1, 5, 10, 99], &enc),
+            Some(vec![5, 10])
+        );
+        assert_eq!(intersect_sorted(&[1, 3, 5], &[3, 4, 5, 6]), vec![3, 5]);
+        assert_eq!(union_sorted(&[1, 3, 5], &[3, 4, 6]), vec![1, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn word_boundary_and_atomic_write() {
+        assert!(has_whole_word_boundary("a index b", 2, 7));
+        assert!(!has_whole_word_boundary("reindex", 2, 7));
+        assert!(!has_whole_word_boundary("index_1", 0, 5));
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("snap.bin");
+        use std::io::Write;
+        atomic_write_file(&target, |f| {
+            f.write_all(b"v1")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+        // Failing write leaves previous file completely intact
+        let res = atomic_write_file(&target, |f| {
+            f.write_all(b"partial")?;
+            Err(LodeError::Other("simulated crash".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+        let priv_dir = dir.path().join("private");
+        ensure_private_dir(&priv_dir).unwrap();
+        assert!(priv_dir.is_dir());
     }
 }

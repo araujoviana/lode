@@ -14,6 +14,7 @@ lode-content-index = { workspace = true }
 lode-fallback = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
