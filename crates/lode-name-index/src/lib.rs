@@ -1,8 +1,14 @@
 //! Compact flat Structure-of-Arrays (SoA) arena for fast filename and path search.
 
+pub mod snapshot;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use lode_core::text::{
+    REGEX_DFA_SIZE_LIMIT, REGEX_NEST_LIMIT, REGEX_SIZE_LIMIT, has_whole_word_boundary,
+};
+use lode_core::varint::{decode_postings, intersect_sorted_with_encoded, write_varint};
 use lode_core::{
     DocId, FileMeta, LodeError, NameHit, Result, SourceId, SourceKind, VolumeRecord,
     pack_trigram_lower,
@@ -10,6 +16,7 @@ use lode_core::{
 use memchr::memmem;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
+use roaring::RoaringBitmap;
 
 const NO_PARENT: u32 = u32::MAX;
 const NO_EXT: u16 = u16::MAX;
@@ -22,6 +29,23 @@ const SCORE_EXACT: u32 = 1000;
 const SCORE_PREFIX: u32 = 500;
 const SCORE_WHOLE_WORD: u32 = 300;
 const SCORE_SUBSTRING: u32 = 100;
+
+/// A descendant record re-inserted during a directory rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedDescendant {
+    pub doc_id: DocId,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_reparse: bool,
+}
+
+/// Outcome of [`NameIndex::rename_path_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameOutcome {
+    pub tombstoned: Vec<DocId>,
+    pub new_root_id: DocId,
+    pub descendants: Vec<RenamedDescendant>,
+}
 
 /// A single positive term in a filename query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +104,9 @@ pub struct NameIndex {
     flags: Vec<u16>,
     source_id: Vec<u16>,
     source_kind: Vec<SourceKind>,
-    path_to_id: HashMap<PathBuf, DocId>,
+    path_to_id: HashMap<(SourceId, PathBuf), DocId>,
     root_paths: HashMap<u32, PathBuf>,
+    tombstones: RoaringBitmap,
     postings: HashMap<u32, Vec<u8>>,
     last_doc: HashMap<u32, u32>,
 }
@@ -121,23 +146,6 @@ impl CompiledNameTerm {
             Self::Regex { regex, whole_word } => match_regex_score(name_orig, regex, *whole_word),
         }
     }
-}
-
-#[inline]
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-#[inline]
-fn has_whole_word_boundary(haystack: &str, start: usize, end: usize) -> bool {
-    let left_ok = start == 0
-        || !haystack[..start]
-            .chars()
-            .next_back()
-            .is_some_and(is_word_char);
-    let right_ok =
-        end == haystack.len() || !haystack[end..].chars().next().is_some_and(is_word_char);
-    left_ok && right_ok
 }
 
 #[inline]
@@ -211,76 +219,6 @@ fn match_regex_score(hay: &str, regex: &Regex, whole_word: bool) -> Option<u32> 
     best
 }
 
-fn write_varint(out: &mut Vec<u8>, mut value: u32) {
-    while value >= 0x80 {
-        out.push(((value as u8) & 0x7F) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let &byte = bytes.get(*pos)?;
-        *pos += 1;
-        if shift == 28 && (byte & 0xF0) != 0 {
-            return None;
-        }
-        result |= ((byte & 0x7F) as u32) << shift;
-        if (byte & 0x80) == 0 {
-            return Some(result);
-        }
-        shift += 7;
-        if shift >= 32 {
-            return None;
-        }
-    }
-}
-
-fn decode_postings(bytes: &[u8]) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    let mut acc = 0u32;
-    while let Some(delta) = read_varint(bytes, &mut pos) {
-        let Some(next) = acc.checked_add(delta) else {
-            break;
-        };
-        out.push(next);
-        acc = next;
-    }
-    out
-}
-
-fn intersect_sorted_with_encoded(acc: &mut Vec<u32>, bytes: &[u8]) {
-    let mut write = 0usize;
-    let mut read = 0usize;
-    let mut pos = 0usize;
-    let mut cur = 0u32;
-
-    while read < acc.len() {
-        let Some(delta) = read_varint(bytes, &mut pos) else {
-            break;
-        };
-        let Some(next) = cur.checked_add(delta) else {
-            break;
-        };
-        cur = next;
-
-        while read < acc.len() && acc[read] < cur {
-            read += 1;
-        }
-        if read < acc.len() && acc[read] == cur {
-            acc[write] = cur;
-            write += 1;
-            read += 1;
-        }
-    }
-
-    acc.truncate(write);
-}
-
 fn extract_trigrams(bytes: &[u8], out: &mut Vec<u32>) {
     if bytes.len() < 3 {
         return;
@@ -290,6 +228,48 @@ fn extract_trigrams(bytes: &[u8], out: &mut Vec<u32>) {
             .windows(3)
             .map(|w| pack_trigram_lower(w[0], w[1], w[2])),
     );
+}
+
+fn strip_descendant_suffix<'a>(parent: &str, candidate: &'a str) -> Option<&'a str> {
+    let p = parent.trim_end_matches(['/', '\\']);
+    if p.is_empty() {
+        if (parent == "/" || parent == "\\")
+            && candidate.starts_with(['/', '\\'])
+            && candidate.len() > 1
+        {
+            return Some(&candidate[1..]);
+        }
+        return None;
+    }
+    let rest = candidate.strip_prefix(p)?;
+    let suffix = rest.strip_prefix(['/', '\\'])?;
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix)
+    }
+}
+
+fn rewrite_descendant_path(new_root: &Path, suffix: &str) -> (PathBuf, PathBuf) {
+    let root_str = new_root.to_string_lossy();
+    let sep = if root_str.contains('\\') && !root_str.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let root_trimmed = root_str.trim_end_matches(['/', '\\']);
+    let suffix_norm = if sep == '\\' {
+        suffix.replace('/', "\\")
+    } else {
+        suffix.replace('\\', "/")
+    };
+    let full = format!("{root_trimmed}{sep}{suffix_norm}");
+    let parent = match full.rfind(['/', '\\']) {
+        Some(0) => full[..1].to_owned(),
+        Some(pos) => full[..pos].to_owned(),
+        None => root_trimmed.to_owned(),
+    };
+    (PathBuf::from(full), PathBuf::from(parent))
 }
 
 impl NameIndex {
@@ -307,8 +287,228 @@ impl NameIndex {
         self.parent_id.is_empty()
     }
 
+    #[inline]
     pub fn unique_trigrams(&self) -> usize {
         self.postings.len()
+    }
+
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.parent_id
+            .len()
+            .saturating_sub(self.tombstones.len() as usize)
+    }
+
+    #[inline]
+    pub fn is_tombstoned(&self, id: DocId) -> bool {
+        self.tombstones.contains(id.0)
+    }
+
+    pub fn doc_id_for_path(&self, source_id: SourceId, path: &Path) -> Option<DocId> {
+        self.path_to_id
+            .get(&(source_id, path.to_path_buf()))
+            .copied()
+            .filter(|&id| !self.tombstones.contains(id.0))
+    }
+
+    /// Insert or replace a record keyed by `(rec.source_id, rec.path)`.
+    ///
+    /// If a live doc already exists at that `(source_id, path)`, its old
+    /// [`DocId`] is tombstoned and returned as `(Some(old_id), new_id)`.
+    pub fn upsert_record(&mut self, rec: &VolumeRecord) -> (Option<DocId>, DocId) {
+        let key = (rec.source_id, rec.path.clone());
+        let old = self
+            .path_to_id
+            .get(&key)
+            .copied()
+            .filter(|&id| !self.tombstones.contains(id.0));
+        if let Some(old_id) = old {
+            self.tombstones.insert(old_id.0);
+        }
+        let new_id = self.insert_record(rec);
+        (old, new_id)
+    }
+
+    /// Collect all live descendant docs under `path` for `source_id`.
+    fn live_descendants(&self, source_id: SourceId, path: &Path) -> Vec<(DocId, PathBuf, String)> {
+        let parent_str = path.to_string_lossy();
+        let mut out = Vec::new();
+        for raw_id in 0..self.parent_id.len() as u32 {
+            if self.tombstones.contains(raw_id) {
+                continue;
+            }
+            if self.source_id[raw_id as usize] != source_id.0 {
+                continue;
+            }
+            let doc_id = DocId(raw_id);
+            let fp = self.full_path(doc_id);
+            let fp_str = fp.to_string_lossy();
+            if let Some(suffix) = strip_descendant_suffix(&parent_str, &fp_str) {
+                let suffix_owned = suffix.to_owned();
+                out.push((doc_id, fp, suffix_owned));
+            }
+        }
+        out
+    }
+
+    /// Tombstone the doc at `(source_id, path)` and, if it is a directory, all
+    /// live descendants under it. Removes tombstoned entries from `path_to_id`
+    /// and returns all newly tombstoned [`DocId`]s.
+    pub fn remove_path(&mut self, source_id: SourceId, path: &Path) -> Vec<DocId> {
+        let key = (source_id, path.to_path_buf());
+        let Some(root_id) = self.path_to_id.remove(&key) else {
+            return Vec::new();
+        };
+
+        let mut tombstoned = Vec::new();
+        let root_is_dir = (self.flags[root_id.index()] & FLAG_IS_DIR) != 0;
+        if self.tombstones.insert(root_id.0) {
+            tombstoned.push(root_id);
+        }
+
+        if root_is_dir {
+            for (desc_id, desc_path, _) in self.live_descendants(source_id, path) {
+                if self.tombstones.insert(desc_id.0) {
+                    tombstoned.push(desc_id);
+                }
+                self.path_to_id.remove(&(source_id, desc_path));
+            }
+        }
+
+        tombstoned
+    }
+
+    /// Rename `(source_id, old_path)` to `new_rec`, tombstoning the old doc and
+    /// any live descendants if `old_path` is a directory, then re-inserting
+    /// `new_rec` and rewritten descendants (parents before children).
+    ///
+    /// Returns `(all_tombstoned_old_ids, new_root_doc_id)`.
+    pub fn rename_path(
+        &mut self,
+        source_id: SourceId,
+        old_path: &Path,
+        new_rec: &VolumeRecord,
+    ) -> (Vec<DocId>, DocId) {
+        let out = self.rename_path_detailed(source_id, old_path, new_rec);
+        (out.tombstoned, out.new_root_id)
+    }
+
+    /// Like [`Self::rename_path`], also returning all newly inserted descendant
+    /// entries so callers can re-index descendant contents cleanly.
+    pub fn rename_path_detailed(
+        &mut self,
+        source_id: SourceId,
+        old_path: &Path,
+        new_rec: &VolumeRecord,
+    ) -> RenameOutcome {
+        let mut tombstoned = Vec::new();
+        let mut descendants_to_reinsert: Vec<(VolumeRecord, bool)> = Vec::new();
+
+        let old_key = (source_id, old_path.to_path_buf());
+        if let Some(old_id) = self.path_to_id.remove(&old_key) {
+            let old_is_dir = (self.flags[old_id.index()] & FLAG_IS_DIR) != 0;
+            if self.tombstones.insert(old_id.0) {
+                tombstoned.push(old_id);
+            }
+
+            if old_is_dir {
+                let descs = self.live_descendants(source_id, old_path);
+                for (desc_id, desc_path, suffix) in descs {
+                    let idx = desc_id.index();
+                    let flags = self.flags[idx];
+                    let (new_desc_path, new_parent_path) =
+                        rewrite_descendant_path(&new_rec.path, &suffix);
+                    let child_rec = VolumeRecord {
+                        path: new_desc_path,
+                        parent_path: Some(new_parent_path),
+                        name: self.name_orig(desc_id).to_owned(),
+                        size: self.size[idx],
+                        mtime_ms: self.mtime_ms[idx],
+                        is_dir: (flags & FLAG_IS_DIR) != 0,
+                        is_reparse: (flags & FLAG_IS_REPARSE) != 0,
+                        source_id: new_rec.source_id,
+                        source_kind: new_rec.source_kind,
+                    };
+                    let was_stale = (flags & FLAG_IS_STALE) != 0;
+                    descendants_to_reinsert.push((child_rec, was_stale));
+
+                    if self.tombstones.insert(desc_id.0) {
+                        tombstoned.push(desc_id);
+                    }
+                    self.path_to_id.remove(&(source_id, desc_path));
+                }
+            }
+        }
+
+        // If a distinct live doc already occupies the destination path, tombstone it.
+        let new_key = (new_rec.source_id, new_rec.path.clone());
+        if let Some(&existing_id) = self.path_to_id.get(&new_key)
+            && self.tombstones.insert(existing_id.0)
+        {
+            tombstoned.push(existing_id);
+        }
+
+        let new_root_id = self.insert_record(new_rec);
+
+        // Sort descendants by path length ascending so parent dirs precede children.
+        descendants_to_reinsert.sort_by_key(|(rec, _)| rec.path.as_os_str().len());
+        let mut descendants = Vec::with_capacity(descendants_to_reinsert.len());
+        for (child_rec, was_stale) in descendants_to_reinsert {
+            let new_child_id = self.insert_record(&child_rec);
+            if was_stale {
+                self.set_stale(new_child_id, true);
+            }
+            descendants.push(RenamedDescendant {
+                doc_id: new_child_id,
+                path: child_rec.path,
+                is_dir: child_rec.is_dir,
+                is_reparse: child_rec.is_reparse,
+            });
+        }
+
+        RenameOutcome {
+            tombstoned,
+            new_root_id,
+            descendants,
+        }
+    }
+
+    pub fn set_stale(&mut self, id: DocId, stale: bool) {
+        let idx = id.index();
+        if idx >= self.flags.len() {
+            return;
+        }
+        if stale {
+            self.flags[idx] |= FLAG_IS_STALE;
+        } else {
+            self.flags[idx] &= !FLAG_IS_STALE;
+        }
+    }
+
+    pub fn set_source_stale(&mut self, source_id: SourceId, stale: bool) {
+        for (idx, &sid) in self.source_id.iter().enumerate() {
+            if sid == source_id.0 {
+                if stale {
+                    self.flags[idx] |= FLAG_IS_STALE;
+                } else {
+                    self.flags[idx] &= !FLAG_IS_STALE;
+                }
+            }
+        }
+    }
+
+    pub fn source_doc_ids(&self, source_id: SourceId) -> Vec<(DocId, PathBuf)> {
+        let mut out = Vec::new();
+        for raw_id in 0..self.parent_id.len() as u32 {
+            if self.tombstones.contains(raw_id) {
+                continue;
+            }
+            if self.source_id[raw_id as usize] == source_id.0 {
+                let doc_id = DocId(raw_id);
+                out.push((doc_id, self.full_path(doc_id)));
+            }
+        }
+        out
     }
 
     /// Insert a record into the SoA arena and index its filename trigrams.
@@ -333,14 +533,15 @@ impl NameIndex {
         let pid = rec
             .parent_path
             .as_ref()
-            .and_then(|p| self.path_to_id.get(p).copied())
+            .and_then(|p| self.path_to_id.get(&(rec.source_id, p.clone())).copied())
             .map(|d| d.0)
             .unwrap_or(NO_PARENT);
 
         if pid == NO_PARENT {
             self.root_paths.insert(raw_id, rec.path.clone());
         }
-        self.path_to_id.insert(rec.path.clone(), id);
+        self.path_to_id
+            .insert((rec.source_id, rec.path.clone()), id);
 
         let ext_id = if rec.is_dir {
             NO_EXT
@@ -529,6 +730,9 @@ impl NameIndex {
                 } => {
                     let regex = RegexBuilder::new(pattern)
                         .case_insensitive(!*case_sensitive)
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .nest_limit(REGEX_NEST_LIMIT)
                         .build()
                         .map_err(|e| LodeError::InvalidRegex {
                             pattern: pattern.clone(),
@@ -578,12 +782,15 @@ impl NameIndex {
             }
             lists.sort_unstable_by_key(|b| b.len());
 
-            let mut acc = decode_postings(lists[0]);
+            let mut acc = decode_postings(lists[0])
+                .ok_or_else(|| LodeError::IndexCorrupt("corrupt name trigram postings".into()))?;
             for bytes in &lists[1..] {
                 if acc.is_empty() {
                     break;
                 }
-                intersect_sorted_with_encoded(&mut acc, bytes);
+                acc = intersect_sorted_with_encoded(&acc, bytes).ok_or_else(|| {
+                    LodeError::IndexCorrupt("corrupt name trigram postings".into())
+                })?;
             }
             if acc.is_empty() {
                 return Ok((0, Vec::new()));
@@ -594,6 +801,9 @@ impl NameIndex {
         };
 
         let eval_doc = |raw_id: u32| -> Option<NameHit> {
+            if self.tombstones.contains(raw_id) {
+                return None;
+            }
             let idx = raw_id as usize;
             let doc_id = DocId(raw_id);
 
@@ -782,6 +992,9 @@ mod tests {
                 } => {
                     let re = RegexBuilder::new(pattern)
                         .case_insensitive(!*case_sensitive)
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .nest_limit(REGEX_NEST_LIMIT)
                         .build()
                         .unwrap();
                     if !*whole_word {
@@ -1258,5 +1471,468 @@ mod tests {
                 assert_eq!(got, exp, "query #{qi} result set mismatch: {q:?}");
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_record_with_source(
+        source_id: SourceId,
+        path: &str,
+        parent: Option<&str>,
+        name: &str,
+        size: u64,
+        mtime_ms: i64,
+        is_dir: bool,
+        source_kind: SourceKind,
+    ) -> VolumeRecord {
+        VolumeRecord {
+            path: PathBuf::from(path),
+            parent_path: parent.map(PathBuf::from),
+            name: name.to_string(),
+            size,
+            mtime_ms,
+            is_dir,
+            is_reparse: false,
+            source_id,
+            source_kind,
+        }
+    }
+
+    #[test]
+    fn path_to_id_is_scoped_by_source_id() {
+        let mut idx = NameIndex::new();
+        let s1 = SourceId(1);
+        let s2 = SourceId(2);
+        let d1 = idx.insert_record(&make_record_with_source(
+            s1,
+            "/shared/config.toml",
+            None,
+            "config.toml",
+            10,
+            100,
+            false,
+            SourceKind::Folder,
+        ));
+        let d2 = idx.insert_record(&make_record_with_source(
+            s2,
+            "/shared/config.toml",
+            None,
+            "config.toml",
+            20,
+            200,
+            false,
+            SourceKind::Wsl,
+        ));
+        assert_ne!(d1, d2);
+        assert_eq!(
+            idx.doc_id_for_path(s1, Path::new("/shared/config.toml")),
+            Some(d1)
+        );
+        assert_eq!(
+            idx.doc_id_for_path(s2, Path::new("/shared/config.toml")),
+            Some(d2)
+        );
+        assert_eq!(
+            idx.doc_id_for_path(SourceId(3), Path::new("/shared/config.toml")),
+            None
+        );
+
+        let removed = idx.remove_path(s1, Path::new("/shared/config.toml"));
+        assert_eq!(removed, vec![d1]);
+        assert!(idx.is_tombstoned(d1));
+        assert!(!idx.is_tombstoned(d2));
+        assert_eq!(
+            idx.doc_id_for_path(s1, Path::new("/shared/config.toml")),
+            None
+        );
+        assert_eq!(
+            idx.doc_id_for_path(s2, Path::new("/shared/config.toml")),
+            Some(d2)
+        );
+    }
+
+    #[test]
+    fn live_upsert_rename_remove_and_dir_subtree_parity() {
+        let mut idx = NameIndex::new();
+        let s1 = SourceId(1);
+        let mut live: std::collections::BTreeMap<PathBuf, VolumeRecord> =
+            std::collections::BTreeMap::new();
+
+        let dir =
+            make_record_with_source(s1, "/proj", None, "proj", 0, 100, true, SourceKind::Folder);
+        let sub = make_record_with_source(
+            s1,
+            "/proj/sub",
+            Some("/proj"),
+            "sub",
+            0,
+            101,
+            true,
+            SourceKind::Folder,
+        );
+        let f1 = make_record_with_source(
+            s1,
+            "/proj/sub/report.txt",
+            Some("/proj/sub"),
+            "report.txt",
+            50,
+            102,
+            false,
+            SourceKind::Folder,
+        );
+        let f2 = make_record_with_source(
+            s1,
+            "/proj/keep.rs",
+            Some("/proj"),
+            "keep.rs",
+            80,
+            103,
+            false,
+            SourceKind::Folder,
+        );
+        // Sibling with similar prefix must NOT be touched by dir remove/rename.
+        let sibling = make_record_with_source(
+            s1,
+            "/proj_other/report.txt",
+            None,
+            "report.txt",
+            99,
+            104,
+            false,
+            SourceKind::Folder,
+        );
+
+        for r in [&dir, &sub, &f1, &f2, &sibling] {
+            let (old, _new) = idx.upsert_record(r);
+            assert!(old.is_none());
+            live.insert(r.path.clone(), r.clone());
+        }
+        assert_eq!(idx.active_len(), 5);
+
+        // Upsert updates existing file and tombstones old DocId.
+        let f1_old = idx
+            .doc_id_for_path(s1, Path::new("/proj/sub/report.txt"))
+            .unwrap();
+        let f1_v2 = make_record_with_source(
+            s1,
+            "/proj/sub/report.txt",
+            Some("/proj/sub"),
+            "report.txt",
+            75,
+            200,
+            false,
+            SourceKind::Folder,
+        );
+        let (old, f1_new) = idx.upsert_record(&f1_v2);
+        assert_eq!(old, Some(f1_old));
+        assert!(idx.is_tombstoned(f1_old));
+        assert!(!idx.is_tombstoned(f1_new));
+        assert_eq!(idx.active_len(), 5);
+        live.insert(f1_v2.path.clone(), f1_v2);
+
+        // Rename directory /proj -> /renamed and verify descendants follow.
+        let renamed_dir = make_record_with_source(
+            s1,
+            "/renamed",
+            None,
+            "renamed",
+            0,
+            300,
+            true,
+            SourceKind::Folder,
+        );
+        let (tombstoned_ids, new_dir_id) = idx.rename_path(s1, Path::new("/proj"), &renamed_dir);
+        assert_eq!(tombstoned_ids.len(), 4);
+        assert!(!idx.is_tombstoned(new_dir_id));
+        assert_eq!(idx.active_len(), 5);
+        assert!(idx.doc_id_for_path(s1, Path::new("/proj")).is_none());
+        assert!(
+            idx.doc_id_for_path(s1, Path::new("/proj/sub/report.txt"))
+                .is_none()
+        );
+        assert!(
+            idx.doc_id_for_path(s1, Path::new("/renamed/sub/report.txt"))
+                .is_some()
+        );
+        assert!(
+            idx.doc_id_for_path(s1, Path::new("/renamed/keep.rs"))
+                .is_some()
+        );
+        assert!(
+            idx.doc_id_for_path(s1, Path::new("/proj_other/report.txt"))
+                .is_some()
+        );
+
+        let moved_report_id = idx
+            .doc_id_for_path(s1, Path::new("/renamed/sub/report.txt"))
+            .unwrap();
+        let moved_meta = idx.meta(moved_report_id).unwrap();
+        assert_eq!(moved_meta.size, 75);
+        assert_eq!(moved_meta.mtime_ms, 200);
+        assert_eq!(moved_meta.path, PathBuf::from("/renamed/sub/report.txt"));
+
+        // Brute-force parity after rename.
+        let expected_after_rename = vec![
+            PathBuf::from("/proj_other/report.txt"),
+            PathBuf::from("/renamed/sub/report.txt"),
+        ];
+        let q_report = NameQuery {
+            terms: vec![NameTerm::Literal {
+                text: "report".into(),
+                case_sensitive: false,
+                whole_word: false,
+            }],
+            limit: 20,
+            ..Default::default()
+        };
+        let (total, hits) = idx.search(&q_report).unwrap();
+        assert_eq!(total, 2);
+        let mut got: Vec<PathBuf> = hits.into_iter().map(|h| h.path).collect();
+        got.sort();
+        assert_eq!(got, expected_after_rename);
+
+        // Short-query (no trigram) scan also skips tombstones.
+        let (short_total, short_hits) = idx
+            .search(&NameQuery {
+                terms: vec![NameTerm::Literal {
+                    text: "rs".into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                }],
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(short_total, 1);
+        assert_eq!(short_hits[0].path, PathBuf::from("/renamed/keep.rs"));
+
+        // Remove directory /renamed -> tombstones entire subtree, leaves sibling intact.
+        let removed_subtree = idx.remove_path(s1, Path::new("/renamed"));
+        assert_eq!(removed_subtree.len(), 4);
+        assert_eq!(idx.active_len(), 1);
+        let src_docs = idx.source_doc_ids(s1);
+        assert_eq!(src_docs.len(), 1);
+        assert_eq!(src_docs[0].1, PathBuf::from("/proj_other/report.txt"));
+
+        // Removing again returns nothing.
+        assert!(idx.remove_path(s1, Path::new("/renamed")).is_empty());
+
+        // Search confirms only sibling remains.
+        let (total_final, hits_final) = idx.search(&q_report).unwrap();
+        assert_eq!(total_final, 1);
+        assert_eq!(hits_final[0].path, PathBuf::from("/proj_other/report.txt"));
+        let _ = live;
+    }
+
+    #[test]
+    fn set_stale_toggles_flag_and_affects_tie_breaking() {
+        let mut idx = NameIndex::new();
+        let s1 = SourceId(1);
+        let s2 = SourceId(2);
+        let id_a = idx.insert_record(&make_record_with_source(
+            s1,
+            "/a/notes.txt",
+            None,
+            "notes.txt",
+            10,
+            500,
+            false,
+            SourceKind::Folder,
+        ));
+        let id_b = idx.insert_record(&make_record_with_source(
+            s2,
+            "/b/notes.txt",
+            None,
+            "notes.txt",
+            10,
+            500,
+            false,
+            SourceKind::Folder,
+        ));
+
+        let q = NameQuery {
+            terms: vec![NameTerm::Literal {
+                text: "notes.txt".into(),
+                case_sensitive: false,
+                whole_word: false,
+            }],
+            limit: 10,
+            ..Default::default()
+        };
+
+        // Initially /a/notes.txt wins by path tie-breaker.
+        let (_, hits) = idx.search(&q).unwrap();
+        assert_eq!(hits[0].doc_id, id_a);
+        assert!(!hits[0].is_stale);
+
+        // Marking id_a stale puts id_b ahead.
+        idx.set_stale(id_a, true);
+        assert!(idx.meta(id_a).unwrap().is_stale);
+        let (_, hits) = idx.search(&q).unwrap();
+        assert_eq!(hits[0].doc_id, id_b);
+        assert!(!hits[0].is_stale);
+        assert_eq!(hits[1].doc_id, id_a);
+        assert!(hits[1].is_stale);
+
+        // Clearing stale restores id_a to first.
+        idx.set_stale(id_a, false);
+        assert!(!idx.meta(id_a).unwrap().is_stale);
+        let (_, hits) = idx.search(&q).unwrap();
+        assert_eq!(hits[0].doc_id, id_a);
+
+        // Source-wide stale toggle.
+        idx.set_source_stale(s1, true);
+        assert!(idx.meta(id_a).unwrap().is_stale);
+        assert!(!idx.meta(id_b).unwrap().is_stale);
+        let (_, hits) = idx.search(&q).unwrap();
+        assert_eq!(hits[0].doc_id, id_b);
+
+        idx.set_source_stale(s1, false);
+        assert!(!idx.meta(id_a).unwrap().is_stale);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_and_corruption_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("name.snapshot");
+
+        let mut idx = NameIndex::new();
+        let s1 = SourceId(1);
+        let s2 = SourceId(2);
+        let root =
+            make_record_with_source(s1, "/root", None, "root", 0, 100, true, SourceKind::Ntfs);
+        let child = make_record_with_source(
+            s1,
+            "/root/café_report.PDF",
+            Some("/root"),
+            "café_report.PDF",
+            4096,
+            200,
+            false,
+            SourceKind::Ntfs,
+        );
+        let deleted = make_record_with_source(
+            s1,
+            "/root/old.txt",
+            Some("/root"),
+            "old.txt",
+            12,
+            150,
+            false,
+            SourceKind::Ntfs,
+        );
+        let wsl = make_record_with_source(
+            s2,
+            "/root/old.txt",
+            None,
+            "old.txt",
+            99,
+            300,
+            false,
+            SourceKind::Wsl,
+        );
+        idx.insert_record(&root);
+        let child_id = idx.insert_record(&child);
+        let del_id = idx.insert_record(&deleted);
+        let wsl_id = idx.insert_record(&wsl);
+        idx.set_stale(child_id, true);
+        idx.remove_path(s1, Path::new("/root/old.txt"));
+
+        let checkpoints = vec![
+            lode_core::Checkpoint {
+                volume_id: "C:".into(),
+                journal_id: 42,
+                cursor: 123_456,
+            },
+            lode_core::Checkpoint {
+                volume_id: "wsl:Ubuntu".into(),
+                journal_id: 7,
+                cursor: 99,
+            },
+        ];
+
+        idx.save_snapshot(&snap_path, &checkpoints).unwrap();
+        let (loaded, loaded_cp) = NameIndex::load_snapshot(&snap_path).unwrap();
+
+        assert_eq!(loaded_cp, checkpoints);
+        assert_eq!(loaded.len(), idx.len());
+        assert_eq!(loaded.active_len(), idx.active_len());
+        assert_eq!(loaded.unique_trigrams(), idx.unique_trigrams());
+        assert!(loaded.is_tombstoned(del_id));
+        assert!(!loaded.is_tombstoned(wsl_id));
+        assert_eq!(loaded.meta(child_id), idx.meta(child_id));
+        assert_eq!(
+            loaded.doc_id_for_path(s2, Path::new("/root/old.txt")),
+            Some(wsl_id)
+        );
+        assert_eq!(loaded.doc_id_for_path(s1, Path::new("/root/old.txt")), None);
+
+        let (total, hits) = loaded
+            .search(&NameQuery {
+                terms: vec![NameTerm::Literal {
+                    text: "café".into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                }],
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(hits[0].path, PathBuf::from("/root/café_report.PDF"));
+        assert!(hits[0].is_stale);
+
+        // Truncated snapshot returns IndexCorrupt.
+        let bytes = std::fs::read(&snap_path).unwrap();
+        let trunc_path = dir.path().join("trunc.snapshot");
+        std::fs::write(&trunc_path, &bytes[..bytes.len() - 5]).unwrap();
+        assert!(matches!(
+            NameIndex::load_snapshot(&trunc_path),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+
+        // Bit-flipped snapshot returns IndexCorrupt.
+        let mut flipped = bytes.clone();
+        flipped[20] ^= 0x01;
+        let flip_path = dir.path().join("flip.snapshot");
+        std::fs::write(&flip_path, &flipped).unwrap();
+        assert!(matches!(
+            NameIndex::load_snapshot(&flip_path),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+
+        // Empty file returns IndexCorrupt.
+        let empty_path = dir.path().join("empty.snapshot");
+        std::fs::write(&empty_path, b"").unwrap();
+        assert!(matches!(
+            NameIndex::load_snapshot(&empty_path),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+
+        // Mutating the loaded index continues to work cleanly (last_doc preserved).
+        let mut loaded = loaded;
+        let extra = make_record_with_source(
+            s1,
+            "/root/café_v2.txt",
+            Some("/root"),
+            "café_v2.txt",
+            100,
+            400,
+            false,
+            SourceKind::Ntfs,
+        );
+        let extra_id = loaded.insert_record(&extra);
+        assert_eq!(extra_id.0, idx.len() as u32);
+        let (t2, _) = loaded
+            .search(&NameQuery {
+                terms: vec![NameTerm::Literal {
+                    text: "café".into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                }],
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t2, 2);
     }
 }

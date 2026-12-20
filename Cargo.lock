@@ -368,6 +368,7 @@ dependencies = [
  "clap",
  "lode-core",
  "lode-engine",
+ "lode-fallback",
  "serde",
  "serde_json",
  "tempfile",

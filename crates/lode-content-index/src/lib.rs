@@ -3,13 +3,30 @@
 //! The multiply-xorshift [`TrigramHasher`] is adapted from `microsoft/tgrep`
 //! (MIT License, copyright Microsoft Corporation / Shengyu Fu).
 
+pub mod segment;
 pub mod verify;
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use lode_core::{DocId, TrigramPlan, pack_trigram_lower};
+use lode_core::fs_util::{atomic_write_file, ensure_private_dir};
+use lode_core::varint::{
+    decode_postings, intersect_sorted, intersect_sorted_with_encoded, union_sorted,
+};
+pub use lode_core::varint::{read_varint, write_varint};
+use lode_core::{DocId, LodeError, Result, TrigramPlan, pack_trigram_lower};
+use roaring::RoaringBitmap;
 
+use segment::{
+    DiskSegment, MANIFEST_VERSION, Manifest, parse_gen_name, read_regular_bounded, segment_dir,
+    try_cleanup_paths, write_segment,
+};
+
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOMBSTONES_BYTES: u64 = 128 * 1024 * 1024;
 pub use verify::{CompiledMatcher, ContentMatcher, ContentTerm};
 
 /// Fast multiply-xorshift hasher tuned for 24-bit packed trigram keys.
@@ -54,55 +71,6 @@ impl BuildHasher for BuildTrigramHasher {
     }
 }
 
-/// Encode an unsigned 32-bit integer using LEB128 varint encoding.
-#[inline]
-pub fn write_varint(out: &mut Vec<u8>, mut value: u32) {
-    while value >= 0x80 {
-        out.push(((value as u8) & 0x7F) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-/// Decode an unsigned 32-bit integer using LEB128 varint encoding.
-///
-/// Returns `None` on truncated input or 32-bit overflow so corrupt posting
-/// lists can never panic.
-#[inline]
-pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let &byte = bytes.get(*pos)?;
-        *pos += 1;
-        if shift == 28 && (byte & 0xF0) != 0 {
-            return None;
-        }
-        result |= ((byte & 0x7F) as u32) << shift;
-        if (byte & 0x80) == 0 {
-            return Some(result);
-        }
-        shift += 7;
-        if shift >= 32 {
-            return None;
-        }
-    }
-}
-
-fn decode_postings(bytes: &[u8]) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    let mut acc = 0u32;
-    while let Some(delta) = read_varint(bytes, &mut pos) {
-        let Some(next) = acc.checked_add(delta) else {
-            break;
-        };
-        out.push(next);
-        acc = next;
-    }
-    out
-}
-
 fn encode_postings(ids: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ids.len());
     let mut prev = 0u32;
@@ -110,76 +78,6 @@ fn encode_postings(ids: &[u32]) -> Vec<u8> {
         write_varint(&mut out, id - prev);
         prev = id;
     }
-    out
-}
-
-fn intersect_sorted_with_encoded(acc: &mut Vec<u32>, bytes: &[u8]) {
-    let mut write = 0usize;
-    let mut read = 0usize;
-    let mut pos = 0usize;
-    let mut cur = 0u32;
-
-    while read < acc.len() {
-        let Some(delta) = read_varint(bytes, &mut pos) else {
-            break;
-        };
-        let Some(next) = cur.checked_add(delta) else {
-            break;
-        };
-        cur = next;
-
-        while read < acc.len() && acc[read] < cur {
-            read += 1;
-        }
-        if read < acc.len() && acc[read] == cur {
-            acc[write] = cur;
-            write += 1;
-            read += 1;
-        }
-    }
-
-    acc.truncate(write);
-}
-
-fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out
-}
-
-fn union_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().max(b.len()));
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
     out
 }
 
@@ -205,9 +103,20 @@ pub enum CandidateSet {
 /// amortized appends, though duplicate or out-of-order IDs are handled safely.
 #[derive(Debug, Default)]
 pub struct ContentIndex {
+    segments: Vec<DiskSegment>,
     postings: HashMap<u32, Vec<u8>, BuildTrigramHasher>,
     last_doc: HashMap<u32, u32, BuildTrigramHasher>,
     indexed_docs: Vec<DocId>,
+    tombstones: RoaringBitmap,
+    next_gen: u64,
+    deferred_cleanup: Vec<PathBuf>,
+}
+
+impl Drop for ContentIndex {
+    fn drop(&mut self) {
+        self.segments.clear();
+        try_cleanup_paths(&mut self.deferred_cleanup);
+    }
 }
 
 impl ContentIndex {
@@ -246,7 +155,7 @@ impl ContentIndex {
                 Some(_prev) => {
                     // Out-of-order doc_id: decode, binary-insert if absent, re-encode.
                     let list = self.postings.entry(tri).or_default();
-                    let mut ids = decode_postings(list);
+                    let mut ids = decode_postings(list).unwrap_or_default();
                     if let Err(pos) = ids.binary_search(&raw_id) {
                         ids.insert(pos, raw_id);
                         *list = encode_postings(&ids);
@@ -269,25 +178,259 @@ impl ContentIndex {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.indexed_docs.len()
+        self.active_docs().len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.indexed_docs.is_empty()
+        self.len() == 0
     }
 
     #[inline]
     pub fn unique_trigrams(&self) -> usize {
-        self.postings.len()
+        if self.segments.is_empty() {
+            return self.postings.len();
+        }
+        let mut set: HashSet<u32, BuildTrigramHasher> = HashSet::default();
+        for &tri in self.postings.keys() {
+            set.insert(tri);
+        }
+        for seg in &self.segments {
+            seg.for_each_trigram(|tri| {
+                set.insert(tri);
+            });
+        }
+        set.len()
     }
 
+    /// Return the live (unflushed) buffer's indexed doc IDs.
+    ///
+    /// For all active docs across flushed segments and the live buffer with
+    /// tombstones removed, call [`Self::active_docs`].
     #[inline]
     pub fn indexed_docs(&self) -> &[DocId] {
         &self.indexed_docs
     }
 
-    /// Evaluate a [`TrigramPlan`] against the inverted index.
+    pub fn remove_doc(&mut self, doc_id: DocId) {
+        self.tombstones.insert(doc_id.0);
+    }
+
+    pub fn remove_docs(&mut self, doc_ids: &[DocId]) {
+        for &doc_id in doc_ids {
+            self.tombstones.insert(doc_id.0);
+        }
+    }
+
+    #[inline]
+    pub fn is_tombstoned(&self, doc_id: DocId) -> bool {
+        self.tombstones.contains(doc_id.0)
+    }
+
+    /// Return all unique active (non-tombstoned) [`DocId`]s across flushed
+    /// segments and the live buffer in sorted order.
+    pub fn active_docs(&self) -> Vec<DocId> {
+        let mut ids: Vec<u32> = self.indexed_docs.iter().map(|d| d.0).collect();
+        for seg in &self.segments {
+            let seg_docs = seg.docs();
+            if ids.is_empty() {
+                ids = seg_docs;
+            } else if !seg_docs.is_empty() {
+                ids = union_sorted(&ids, &seg_docs);
+            }
+        }
+        ids.retain(|&id| !self.tombstones.contains(id));
+        ids.into_iter().map(DocId).collect()
+    }
+
+    #[inline]
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Flush the live buffer to a new immutable segment (if non-empty), persist
+    /// versioned `tombstones_<gen>.roar` and commit `manifest.json` atomically,
+    /// then clean up any unreferenced orphan `seg_<u64>` / `tombstones_<u64>.roar`
+    /// entries under `dir`.
+    ///
+    /// Returns `Ok(true)` if a new segment was written, `Ok(false)` if only the
+    /// manifest/tombstones were updated.
+    pub fn flush(&mut self, dir: &Path) -> Result<bool> {
+        ensure_private_dir(dir)?;
+
+        let mut flushed_new_seg = false;
+        if !self.indexed_docs.is_empty() || !self.postings.is_empty() {
+            let generation = self.next_gen;
+            let next = generation
+                .checked_add(1)
+                .ok_or_else(|| LodeError::Other("segment generation space exhausted".into()))?;
+            let meta = write_segment(dir, generation, &self.postings, &self.indexed_docs)?;
+            let seg = DiskSegment::open(dir, &meta)?;
+            self.segments.push(seg);
+            self.next_gen = next;
+            self.postings.clear();
+            self.last_doc.clear();
+            self.indexed_docs.clear();
+            flushed_new_seg = true;
+        }
+
+        // Write a NEW versioned tombstone file BEFORE updating manifest.json so
+        // a crash between the two renames never bricks the previous manifest.
+        let tomb_gen = self.next_gen;
+        let next_after_tomb = tomb_gen
+            .checked_add(1)
+            .ok_or_else(|| LodeError::Other("tombstone generation space exhausted".into()))?;
+        let tomb_name = format!("tombstones_{tomb_gen}.roar");
+        let mut tomb_bytes = Vec::new();
+        self.tombstones
+            .serialize_into(&mut tomb_bytes)
+            .map_err(|e| LodeError::Other(format!("failed to serialize tombstones: {e}")))?;
+        let tomb_hash = blake3::hash(&tomb_bytes).to_hex().to_string();
+        atomic_write_file(&dir.join(&tomb_name), |f| {
+            f.write_all(&tomb_bytes)?;
+            Ok(())
+        })?;
+        self.next_gen = next_after_tomb;
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            next_gen: self.next_gen,
+            tombstones_gen: Some(tomb_gen),
+            tombstones_blake3: Some(tomb_hash),
+            segments: self.segments.iter().map(|s| s.meta().clone()).collect(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| LodeError::Other(format!("failed to serialize manifest: {e}")))?;
+        atomic_write_file(&dir.join("manifest.json"), |f| {
+            f.write_all(&manifest_bytes)?;
+            Ok(())
+        })?;
+
+        // Queue any unreferenced `seg_<u64>` dirs and superseded `tombstones_<u64>.roar` files.
+        let active_dirs: HashSet<PathBuf> = self
+            .segments
+            .iter()
+            .map(|s| segment_dir(dir, s.meta().generation))
+            .collect();
+        let active_tomb = dir.join(&tomb_name);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let is_orphan_seg = ft.is_dir()
+                    && parse_gen_name(&name, "seg_", "").is_some()
+                    && !active_dirs.contains(&path);
+                let is_orphan_tomb = ft.is_file()
+                    && (parse_gen_name(&name, "tombstones_", ".roar").is_some()
+                        || name == "tombstones.roar")
+                    && path != active_tomb;
+                if (is_orphan_seg || is_orphan_tomb) && !self.deferred_cleanup.contains(&path) {
+                    self.deferred_cleanup.push(path);
+                }
+            }
+        }
+        try_cleanup_paths(&mut self.deferred_cleanup);
+
+        Ok(flushed_new_seg)
+    }
+
+    /// Open a persisted content index directory, verifying `manifest.json`,
+    /// its referenced tombstone snapshot, and every active immutable segment's
+    /// BLAKE3 hashes and structural bounds. Unreferenced orphan entries are ignored.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let manifest_bytes = read_regular_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+        let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| LodeError::IndexCorrupt(format!("corrupt manifest.json: {e}")))?;
+        if manifest.version != MANIFEST_VERSION {
+            return Err(LodeError::IndexCorrupt(format!(
+                "unsupported manifest version {}",
+                manifest.version
+            )));
+        }
+
+        let tombstones = match manifest.tombstones_blake3 {
+            Some(ref expected_hash) => {
+                let tomb_filename = match manifest.tombstones_gen {
+                    Some(g) => format!("tombstones_{g}.roar"),
+                    None => "tombstones.roar".to_string(),
+                };
+                let tomb_bytes = read_regular_bounded(
+                    &dir.join(&tomb_filename),
+                    MAX_TOMBSTONES_BYTES,
+                )
+                .map_err(|e| {
+                    LodeError::IndexCorrupt(format!("missing or unreadable {tomb_filename}: {e}"))
+                })?;
+                let actual_hash = blake3::hash(&tomb_bytes).to_hex();
+                if actual_hash.as_str() != expected_hash.as_str() {
+                    return Err(LodeError::IndexCorrupt(format!(
+                        "BLAKE3 mismatch for {tomb_filename}"
+                    )));
+                }
+                RoaringBitmap::deserialize_from(&tomb_bytes[..]).map_err(|e| {
+                    LodeError::IndexCorrupt(format!("corrupt {tomb_filename} bitmap: {e}"))
+                })?
+            }
+            None => RoaringBitmap::new(),
+        };
+
+        let mut seen_gens = HashSet::new();
+        let mut next_gen = manifest.next_gen;
+        if let Some(tg) = manifest.tombstones_gen {
+            next_gen = next_gen.max(tg.checked_add(1).ok_or_else(|| {
+                LodeError::IndexCorrupt("tombstones_gen overflows next_gen".into())
+            })?);
+        }
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        for meta in &manifest.segments {
+            if !seen_gens.insert(meta.generation) {
+                return Err(LodeError::IndexCorrupt(format!(
+                    "duplicate segment generation {} in manifest",
+                    meta.generation
+                )));
+            }
+            let seg = DiskSegment::open(dir, meta)?;
+            next_gen = next_gen.max(meta.generation.checked_add(1).ok_or_else(|| {
+                LodeError::IndexCorrupt("segment generation overflows next_gen".into())
+            })?);
+            segments.push(seg);
+        }
+
+        Ok(Self {
+            segments,
+            postings: HashMap::default(),
+            last_doc: HashMap::default(),
+            indexed_docs: Vec::new(),
+            tombstones,
+            next_gen,
+            deferred_cleanup: Vec::new(),
+        })
+    }
+
+    fn gather_trigram_slices(&self, tri: u32) -> Vec<&[u8]> {
+        let mut slices = Vec::new();
+        for seg in &self.segments {
+            if let Some((_, slice)) = seg.lookup_postings(tri) {
+                slices.push(slice);
+            }
+        }
+        if let Some(live) = self.postings.get(&tri)
+            && !live.is_empty()
+        {
+            slices.push(live.as_slice());
+        }
+        slices
+    }
+
+    /// Evaluate a [`TrigramPlan`] across all flushed segments and the live
+    /// buffer, excluding tombstoned [`DocId`]s from returned candidate lists.
     pub fn candidates(&self, plan: &TrigramPlan) -> CandidateSet {
         match plan {
             TrigramPlan::MatchAll => CandidateSet::All,
@@ -295,22 +438,30 @@ impl ContentIndex {
                 if tris.is_empty() {
                     return CandidateSet::All;
                 }
-                let mut lists = Vec::with_capacity(tris.len());
+                let mut per_tri: Vec<(usize, Vec<&[u8]>)> = Vec::with_capacity(tris.len());
                 for &tri in tris {
-                    let Some(bytes) = self.postings.get(&tri) else {
+                    let slices = self.gather_trigram_slices(tri);
+                    if slices.is_empty() {
                         return CandidateSet::Ids(Vec::new());
-                    };
-                    lists.push(bytes.as_slice());
+                    }
+                    let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
+                    per_tri.push((total_bytes, slices));
                 }
-                lists.sort_unstable_by_key(|b| b.len());
+                per_tri.sort_unstable_by_key(|(bytes, _)| *bytes);
 
-                let mut acc = decode_postings(lists[0]);
-                for bytes in &lists[1..] {
+                let mut acc = decode_union(&per_tri[0].1);
+                for (_, slices) in &per_tri[1..] {
                     if acc.is_empty() {
                         break;
                     }
-                    intersect_sorted_with_encoded(&mut acc, bytes);
+                    if slices.len() == 1 {
+                        acc = intersect_sorted_with_encoded(&acc, slices[0]).unwrap_or_default();
+                    } else {
+                        let tri_ids = decode_union(slices);
+                        acc = intersect_sorted(&acc, &tri_ids);
+                    }
                 }
+                acc.retain(|&id| !self.tombstones.contains(id));
                 CandidateSet::Ids(acc)
             }
             TrigramPlan::All(plans) => {
@@ -335,7 +486,10 @@ impl ContentIndex {
                         }
                     }
                 }
-                acc.map_or(CandidateSet::All, CandidateSet::Ids)
+                acc.map_or(CandidateSet::All, |mut ids| {
+                    ids.retain(|&id| !self.tombstones.contains(id));
+                    CandidateSet::Ids(ids)
+                })
             }
             TrigramPlan::Or(plans) => {
                 if plans.is_empty() {
@@ -354,10 +508,24 @@ impl ContentIndex {
                         }
                     }
                 }
+                acc.retain(|&id| !self.tombstones.contains(id));
                 CandidateSet::Ids(acc)
             }
         }
     }
+}
+
+fn decode_union(slices: &[&[u8]]) -> Vec<u32> {
+    let mut acc = Vec::new();
+    for &slice in slices {
+        let ids = decode_postings(slice).unwrap_or_default();
+        if acc.is_empty() {
+            acc = ids;
+        } else if !ids.is_empty() {
+            acc = union_sorted(&acc, &ids);
+        }
+    }
+    acc
 }
 
 #[cfg(test)]
@@ -776,5 +944,292 @@ mod tests {
             );
             assert_eq!(indexed_hits, brute_hits, "parity mismatch in case #{ci}");
         }
+    }
+
+    #[test]
+    fn multi_segment_flush_reopen_and_search_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        let mut docs: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+
+        // Batch 1 (with non-monotonic doc_ids)
+        let batch1 = [
+            (DocId(10), "alpha beta shared"),
+            (DocId(2), "alpha gamma unique_b1"),
+            (DocId(7), "omega delta"),
+        ];
+        for (id, text) in batch1 {
+            idx.index_text(id, text);
+            docs.insert(id.0, text.to_string());
+        }
+        assert!(idx.flush(&seg_dir).unwrap());
+        assert_eq!(idx.segment_count(), 1);
+        assert!(idx.indexed_docs().is_empty());
+
+        // Batch 2 (including doc spanning two segments: DocId(10) gets extra text)
+        let batch2 = [
+            (DocId(1), "café alpha"),
+            (DocId(15), "beta omega shared"),
+            (DocId(10), "epsilon_seg2"),
+        ];
+        for (id, text) in batch2 {
+            idx.index_text(id, text);
+            docs.entry(id.0)
+                .and_modify(|s| {
+                    s.push('\n');
+                    s.push_str(text);
+                })
+                .or_insert_with(|| text.to_string());
+        }
+        assert!(idx.flush(&seg_dir).unwrap());
+        assert_eq!(idx.segment_count(), 2);
+
+        // Live unflushed batch 3
+        idx.index_text(DocId(20), "alpha live_only shared");
+        docs.insert(20, "alpha live_only shared".to_string());
+
+        // Flushing nothing returns Ok(false) when called on reopened empty live buffer.
+        let mut reopened = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened.segment_count(), 2);
+        assert!(!reopened.flush(&seg_dir).unwrap());
+        assert_eq!(
+            reopened.active_docs(),
+            vec![DocId(1), DocId(2), DocId(7), DocId(10), DocId(15)]
+        );
+
+        // Re-add live doc 20 to reopened and verify multi-segment + live parity.
+        reopened.index_text(DocId(20), "alpha live_only shared");
+        assert_eq!(reopened.len(), 6);
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::And(trigrams_for("alpha"))),
+            CandidateSet::Ids(vec![1, 2, 10, 20])
+        );
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::And(trigrams_for("shared"))),
+            CandidateSet::Ids(vec![10, 15, 20])
+        );
+        // Cross-segment AND for DocId(10) ("alpha" in seg_0, "epsilon_seg2" in seg_1)
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::All(vec![
+                TrigramPlan::And(trigrams_for("alpha")),
+                TrigramPlan::And(trigrams_for("epsilon_seg2")),
+            ])),
+            CandidateSet::Ids(vec![10])
+        );
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::Or(vec![
+                TrigramPlan::And(trigrams_for("café")),
+                TrigramPlan::And(trigrams_for("live_only")),
+            ])),
+            CandidateSet::Ids(vec![1, 20])
+        );
+
+        // Also flush batch 3 with empty text doc (< 3 bytes => 0 trigrams)
+        reopened.index_text(DocId(99), "hi");
+        assert!(reopened.flush(&seg_dir).unwrap());
+        assert_eq!(reopened.segment_count(), 3);
+        let reopened2 = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened2.segment_count(), 3);
+        assert!(reopened2.active_docs().contains(&DocId(99)));
+        assert_eq!(reopened2.len(), 7);
+    }
+
+    #[test]
+    fn tombstones_suppress_flushed_segments_after_edit_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        idx.index_text(DocId(1), "secret needle old_version");
+        idx.index_text(DocId(2), "keep needle forever");
+        idx.index_text(DocId(3), "remove me needle");
+        assert!(idx.flush(&seg_dir).unwrap());
+
+        // Edit doc 1 -> tombstone 1, index new DocId(4)
+        idx.remove_doc(DocId(1));
+        idx.index_text(DocId(4), "secret needle new_version");
+        // Delete doc 3
+        idx.remove_docs(&[DocId(3)]);
+
+        assert!(idx.is_tombstoned(DocId(1)));
+        assert!(!idx.is_tombstoned(DocId(2)));
+        assert!(idx.is_tombstoned(DocId(3)));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.active_docs(), vec![DocId(2), DocId(4)]);
+
+        assert_eq!(
+            idx.candidates(&TrigramPlan::And(trigrams_for("needle"))),
+            CandidateSet::Ids(vec![2, 4])
+        );
+        assert_eq!(
+            idx.candidates(&TrigramPlan::And(trigrams_for("old_version"))),
+            CandidateSet::Ids(vec![])
+        );
+        assert_eq!(
+            idx.candidates(&TrigramPlan::Or(vec![
+                TrigramPlan::And(trigrams_for("old_version")),
+                TrigramPlan::And(trigrams_for("new_version")),
+            ])),
+            CandidateSet::Ids(vec![4])
+        );
+
+        // Flush tombstones + new segment and reopen.
+        assert!(idx.flush(&seg_dir).unwrap());
+        let mut reopened = ContentIndex::open(&seg_dir).unwrap();
+        assert!(reopened.is_tombstoned(DocId(1)));
+        assert!(reopened.is_tombstoned(DocId(3)));
+        assert_eq!(reopened.active_docs(), vec![DocId(2), DocId(4)]);
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::And(trigrams_for("needle"))),
+            CandidateSet::Ids(vec![2, 4])
+        );
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::And(trigrams_for("old_version"))),
+            CandidateSet::Ids(vec![])
+        );
+
+        // Deleting remaining doc and flushing with empty live buffer persists tombstones.
+        reopened.remove_doc(DocId(2));
+        assert!(!reopened.flush(&seg_dir).unwrap());
+        let reopened2 = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened2.active_docs(), vec![DocId(4)]);
+    }
+
+    #[test]
+    fn corrupt_or_truncated_segment_and_manifest_return_index_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        idx.index_text(DocId(1), "alpha beta gamma");
+        idx.index_text(DocId(2), "beta gamma delta");
+        idx.flush(&seg_dir).unwrap();
+
+        // Corrupt postings.bin
+        let postings_path = seg_dir.join("seg_0/postings.bin");
+        let orig_postings = std::fs::read(&postings_path).unwrap();
+        let mut bad_postings = orig_postings.clone();
+        bad_postings[0] ^= 0xFF;
+        std::fs::write(&postings_path, &bad_postings).unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        std::fs::write(&postings_path, &orig_postings).unwrap();
+
+        // Truncate lookup.bin
+        let lookup_path = seg_dir.join("seg_0/lookup.bin");
+        let orig_lookup = std::fs::read(&lookup_path).unwrap();
+        std::fs::write(&lookup_path, &orig_lookup[..orig_lookup.len() - 4]).unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        std::fs::write(&lookup_path, &orig_lookup).unwrap();
+
+        // Corrupt docs.bin
+        let docs_path = seg_dir.join("seg_0/docs.bin");
+        let orig_docs = std::fs::read(&docs_path).unwrap();
+        std::fs::write(&docs_path, &orig_docs[..2]).unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        std::fs::write(&docs_path, &orig_docs).unwrap();
+
+        // Corrupt versioned tombstones file referenced by manifest.json
+        let tomb_name = {
+            let m: Manifest =
+                serde_json::from_slice(&std::fs::read(seg_dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            format!("tombstones_{}.roar", m.tombstones_gen.unwrap())
+        };
+        let tomb_path = seg_dir.join(tomb_name);
+        let orig_tomb = std::fs::read(&tomb_path).unwrap();
+        std::fs::write(&tomb_path, b"corrupt").unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        std::fs::write(&tomb_path, &orig_tomb).unwrap();
+
+        // Corrupt manifest.json
+        let manifest_path = seg_dir.join("manifest.json");
+        let orig_manifest = std::fs::read(&manifest_path).unwrap();
+        std::fs::write(&manifest_path, b"{not json").unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+
+        // Bad manifest version
+        std::fs::write(
+            &manifest_path,
+            br#"{"version":999,"next_gen":1,"tombstones_blake3":null,"segments":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ContentIndex::open(&seg_dir),
+            Err(LodeError::IndexCorrupt(_))
+        ));
+        std::fs::write(&manifest_path, &orig_manifest).unwrap();
+
+        // Valid again once restored.
+        assert!(ContentIndex::open(&seg_dir).is_ok());
+    }
+
+    #[test]
+    fn crash_simulation_orphan_segment_ignored_and_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        idx.index_text(DocId(1), "survives crash cleanly");
+        idx.flush(&seg_dir).unwrap();
+
+        // Simulate crash leaving behind an unreferenced half-written seg_99/
+        let orphan = seg_dir.join("seg_99");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("lookup.bin"), b"partial garbage").unwrap();
+        assert!(orphan.exists());
+
+        // Reopen succeeds and ignores orphan completely.
+        let mut reopened = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened.segment_count(), 1);
+        assert_eq!(
+            reopened.candidates(&TrigramPlan::And(trigrams_for("survives"))),
+            CandidateSet::Ids(vec![1])
+        );
+        assert!(orphan.exists());
+
+        // Next flush removes unreferenced orphan directory.
+        reopened.index_text(DocId(2), "after recovery");
+        assert!(reopened.flush(&seg_dir).unwrap());
+        assert!(!orphan.exists());
+        assert_eq!(reopened.segment_count(), 2);
+    }
+
+    #[test]
+    fn empty_trigram_segment_handles_zero_byte_postings() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("content");
+
+        let mut idx = ContentIndex::new();
+        idx.index_text(DocId(1), "ab");
+        idx.index_text(DocId(2), "");
+        assert!(idx.flush(&seg_dir).unwrap());
+        assert_eq!(
+            std::fs::metadata(seg_dir.join("seg_0/postings.bin"))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let reopened = ContentIndex::open(&seg_dir).unwrap();
+        assert_eq!(reopened.segment_count(), 1);
+        assert_eq!(reopened.active_docs(), vec![DocId(1), DocId(2)]);
+        assert_eq!(reopened.unique_trigrams(), 0);
     }
 }

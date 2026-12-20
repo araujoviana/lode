@@ -1,5 +1,8 @@
 //! Exact match verification and UTF-8-safe snippet extraction for content hits.
 
+use lode_core::text::{
+    REGEX_DFA_SIZE_LIMIT, REGEX_NEST_LIMIT, REGEX_SIZE_LIMIT, has_whole_word_boundary,
+};
 use lode_core::{ContentMatch, LodeError, MatchLocation, Result};
 use memchr::{memchr, memchr_iter, memmem, memrchr};
 use regex::{Regex, RegexBuilder};
@@ -45,23 +48,6 @@ enum CompiledTerm {
 pub struct CompiledMatcher {
     terms: Vec<CompiledTerm>,
     excluded: Vec<Regex>,
-}
-
-#[inline]
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-#[inline]
-fn has_whole_word_boundary(haystack: &str, start: usize, end: usize) -> bool {
-    let left_ok = start == 0
-        || !haystack[..start]
-            .chars()
-            .next_back()
-            .is_some_and(is_word_char);
-    let right_ok =
-        end == haystack.len() || !haystack[end..].chars().next().is_some_and(is_word_char);
-    left_ok && right_ok
 }
 
 impl CompiledTerm {
@@ -144,6 +130,9 @@ impl ContentMatcher {
                         let escaped = regex::escape(text);
                         let regex = RegexBuilder::new(&escaped)
                             .case_insensitive(true)
+                            .size_limit(REGEX_SIZE_LIMIT)
+                            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                            .nest_limit(REGEX_NEST_LIMIT)
                             .build()
                             .map_err(|e| LodeError::InvalidRegex {
                                 pattern: text.clone(),
@@ -162,6 +151,9 @@ impl ContentMatcher {
                 } => {
                     let regex = RegexBuilder::new(pattern)
                         .case_insensitive(!*case_sensitive)
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .nest_limit(REGEX_NEST_LIMIT)
                         .build()
                         .map_err(|e| LodeError::InvalidRegex {
                             pattern: pattern.clone(),
@@ -184,6 +176,9 @@ impl ContentMatcher {
             let escaped = regex::escape(excl);
             let regex = RegexBuilder::new(&escaped)
                 .case_insensitive(true)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                .nest_limit(REGEX_NEST_LIMIT)
                 .build()
                 .map_err(|e| LodeError::InvalidRegex {
                     pattern: excl.clone(),
