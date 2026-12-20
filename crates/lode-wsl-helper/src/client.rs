@@ -741,7 +741,7 @@ pub fn run_tcp_session(mut stream: TcpStream, config: &SessionConfig) -> Result<
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::net::TcpListener;

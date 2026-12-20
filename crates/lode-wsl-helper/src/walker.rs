@@ -154,7 +154,7 @@ pub fn walk_roots(config: &WalkConfig) -> Result<Vec<WslWireRecord>> {
     Ok(records)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

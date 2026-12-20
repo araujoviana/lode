@@ -1,28 +1,38 @@
 //! End-to-end Milestone 7 integration test between `lode-wsl-helper::client`
 //! and `lode-engine::wsl::WslBridgeServer` over real loopback TCP.
 
+#[cfg(unix)]
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::thread;
 
+#[cfg(unix)]
 use lode_core::SourceKind;
 use lode_engine::wsl::WslTcpListener;
-use lode_engine::{
-    Engine, EngineConfig, MockWslProbe, SearchOptions, WslBridgeConfig, WslBridgeServer,
-};
+use lode_engine::{Engine, WslBridgeConfig, WslBridgeServer};
+#[cfg(unix)]
+use lode_engine::{EngineConfig, MockWslProbe, SearchOptions};
+#[cfg(unix)]
 use lode_fallback::ExclusionRules;
 use lode_ipc::PROTOCOL_VERSION;
 use lode_ipc::wsl::{
     MAX_WSL_HANDSHAKE_BYTES, MSG_WSL_AUTH_RESULT, MSG_WSL_HELLO, WslAuthResult, WslHello,
-    WslWatchMode, WslWireChange, WslWireRecord,
+    WslWatchMode,
 };
+#[cfg(unix)]
+use lode_ipc::wsl::{WslWireChange, WslWireRecord};
 use lode_ipc::{read_frame, write_frame};
-use lode_wsl_helper::client::{SessionConfig, connect_tcp, run_session};
+use lode_wsl_helper::client::connect_tcp;
+#[cfg(unix)]
+use lode_wsl_helper::client::{SessionConfig, run_session};
+#[cfg(unix)]
 use lode_wsl_helper::watcher::WatchPreference;
 
 const VALID_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 const WRONG_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210";
 
+#[cfg(unix)]
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -96,6 +106,7 @@ fn wsl_bridge_rejects_unauthenticated_and_wrong_token_clients() {
     assert_eq!(engine.status(false).name_records, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn wsl_helper_to_engine_end_to_end_text_pdf_changes_and_stale_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
