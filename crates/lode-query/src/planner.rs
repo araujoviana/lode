@@ -3,6 +3,7 @@
 //! The `regex-syntax` HIR-to-trigram decomposition concept is adapted from
 //! `microsoft/tgrep` (MIT License, copyright Microsoft Corporation / Shengyu Fu).
 
+use lode_core::text::REGEX_NEST_LIMIT;
 use lode_core::{LodeError, Result, TrigramPlan, fold_ascii_lower, pack_trigram_lower};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, Hir, HirKind};
@@ -38,7 +39,7 @@ pub fn build_literal_plan(literal: &str, case_insensitive: bool) -> TrigramPlan 
 pub fn build_regex_plan(pattern: &str, case_insensitive: bool) -> Result<TrigramPlan> {
     let hir = ParserBuilder::new()
         .case_insensitive(case_insensitive)
-        .nest_limit(64)
+        .nest_limit(REGEX_NEST_LIMIT)
         .build()
         .parse(pattern)
         .map_err(|err| LodeError::InvalidRegex {
@@ -48,10 +49,29 @@ pub fn build_regex_plan(pattern: &str, case_insensitive: bool) -> Result<Trigram
     Ok(hir_to_plan(&hir))
 }
 
-/// Combine all positive terms in a [`ParsedQuery`] into a single conjunctive trigram plan.
+/// Combine all positive terms in a [`ParsedQuery`] into a trigram plan.
+///
+/// Outer `term_groups` are combined with logical OR and inner terms with
+/// logical AND. If `term_groups` is empty, falls back to `parsed.terms` if
+/// non-empty, otherwise returns [`TrigramPlan::MatchAll`].
 pub fn build_query_plan(parsed: &ParsedQuery) -> Result<TrigramPlan> {
-    let mut plans = Vec::with_capacity(parsed.terms.len());
-    for term in &parsed.terms {
+    if parsed.term_groups.is_empty() {
+        if parsed.terms.is_empty() {
+            return Ok(TrigramPlan::MatchAll);
+        }
+        return terms_to_plan(&parsed.terms);
+    }
+
+    let mut group_plans = Vec::with_capacity(parsed.term_groups.len());
+    for group in &parsed.term_groups {
+        group_plans.push(terms_to_plan(group)?);
+    }
+    Ok(TrigramPlan::or_all(group_plans))
+}
+
+fn terms_to_plan(terms: &[QueryTerm]) -> Result<TrigramPlan> {
+    let mut plans = Vec::with_capacity(terms.len());
+    for term in terms {
         let plan = match term {
             QueryTerm::Literal {
                 text,
@@ -356,5 +376,45 @@ mod tests {
             build_query_plan(&bad_regex),
             Err(LodeError::InvalidRegex { .. })
         ));
+    }
+
+    #[test]
+    fn build_query_plan_handles_or_groups_and_fallback() {
+        let q = parse_query("alpha beta OR gamma", QueryOptions::default()).unwrap();
+        let plan = build_query_plan(&q).unwrap();
+        assert!(plan_matches(&plan, &doc_trigrams("alpha and beta")));
+        assert!(plan_matches(&plan, &doc_trigrams("only gamma here")));
+        assert!(!plan_matches(&plan, &doc_trigrams("alpha only")));
+        assert!(!plan_matches(&plan, &doc_trigrams("delta epsilon")));
+
+        let absorbed = parse_query("alpha OR a", QueryOptions::default()).unwrap();
+        assert_eq!(build_query_plan(&absorbed).unwrap(), TrigramPlan::MatchAll);
+
+        let fallback = ParsedQuery {
+            raw: "hello".into(),
+            terms: vec![QueryTerm::Literal {
+                text: "hello".into(),
+                case_sensitive: false,
+                whole_word: false,
+            }],
+            term_groups: Vec::new(),
+            excluded_terms: Vec::new(),
+            extensions: Vec::new(),
+            path_filters: Vec::new(),
+            source_filters: Vec::new(),
+            size_filters: Vec::new(),
+            date_filters: Vec::new(),
+            case_sensitive: false,
+            whole_word: false,
+        };
+        let fb_plan = build_query_plan(&fallback).unwrap();
+        assert!(plan_matches(&fb_plan, &doc_trigrams("say hello")));
+        assert!(!plan_matches(&fb_plan, &doc_trigrams("goodbye")));
+
+        let empty = ParsedQuery {
+            terms: Vec::new(),
+            ..fallback
+        };
+        assert_eq!(build_query_plan(&empty).unwrap(), TrigramPlan::MatchAll);
     }
 }
