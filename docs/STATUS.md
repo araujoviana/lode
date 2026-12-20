@@ -22,31 +22,29 @@
 ### M3 — Segmented LSM Content Index, Full Query Language, Multi-Encoding Extraction, Proptest & Fuzz (`e4e88b8`)
 - `SizeFilter`/`DateFilter`, `OR` `term_groups`, `encoding_rs` multi-encoding extractor, `ExternalSegmentBuilder`, LSM compaction, single `lode_commit.json`, 4 `cargo-fuzz` targets (130/130 passing).
 
-### M4 — PDF/Office Extractors, LZ4 Text Cache, Sandboxed Parser Worker & Security Hardening
-- **`lode-ipc`** (`d22baf4`, hardened in M4 commit): Bounded binary framing `[b"LDIP"][ver][kind][len][payload]` (`MAX_FRAME_BYTES = 256 MiB`, incremental `take()` payload reader with 64 KiB initial cap), compact binary `ParseRequest` + JSON `ParseResponse`.
-- **`lode-extractors`** (pure Rust, zero `unsafe`, 10 committed fixtures under `tests/fixtures/docs/`):
-  - `zip_guard.rs`: `OLE_MAGIC` encrypted detection, entry count cap (20,000), declared + actual decompressed size enforcement (`entry.take(allowed + 1)`), compression ratio cap, `compressed == 0` guard, shared `total_decompressed` budget, `validate_zip_archive`.
-  - `pdf.rs`: `lopdf 0.48` inside `catch_unwind`, `LoadOptions::max_decompressed_size`, `MAX_PDF_PAGES = 10_000`, cumulative remaining budget passed per page, `Corrupt` vs `NoExtractableText` distinction, 1-based `MatchLocation::PdfPage`.
-  - `docx.rs`: `zip` + streaming `quick-xml` inside `catch_unwind`, balanced element tag stack (max depth 256), paragraph buffer stack (nested textboxes preserve outer paragraph text), strict deduplicated numeric `header`/`footer` parts, `MatchLocation::Paragraph`.
-  - `xlsx.rs`: Streaming `quick-xml` after `validate_zip_archive` inside `catch_unwind` (**`calamine` removed** after M4 security review flagged dense grid OOM on sparse `A1`+`XFD1048576` sheets!), counts *every* `<c>` cell against `MAX_XLSX_CELLS = 500_000`, supports shared strings (`t="s"`, rich-text `<r><t>`, skips `<rPh>`), inline strings, booleans, numbers, skips errors, `MatchLocation::XlsxCell`.
-  - `pptx.rs`: Numeric slide + notes ordering (rejecting leading zeros like `slide01.xml`), balanced tag stack, paragraph stack, `MatchLocation::PptxSlide`.
-  - `LegacyOfficeExtractor` (`doc`/`xls`/`ppt` → `UnsupportedFormat`), `is_structured_doc_ext()`.
-- **`lode-content-index`**: `TextCache` (`cache.rs`, zero `unsafe`) with `lz4_flex::compress_prepend_size`, pre-decompress size OOM guard, atomic `[b"LDC1"]` + trailing BLAKE3 verified before header parsing; `CompiledMatcher::verify_document` resolving `MatchLocation` spans via `partition_point`.
-- **`lode-parser-worker`**: Out-of-process worker with Unix self-hardening (`RLIMIT_FSIZE=0`, `RLIMIT_CORE=0`, Linux `PR_SET_NO_NEW_PRIVS` with explicit `libc::c_ulong` args), `catch_unwind`, and `SkipReason::TooLarge` fallback on response encode overflow.
-- **`lode-engine` & `lode-cli`**: `sandbox.rs` (`InProcessParserSandbox` + `SubprocessParserSandbox` with `env_clear()`, Windows `SystemRoot` preservation, fail-closed Windows Job Object wrapper, `max_memory_bytes` respawn, symlink-safe sibling worker discovery, non-blocking timeout detach); structured doc routing; versioned `content/cache_<commit_gen>.lz4` pinned in `lode_commit.json`; legacy `content_dir` symlink check; `purge_index_dir` cleanup even without `content/manifest.json`; `ChangeEvent::Rename` exclusion cleanup for both paths; CLI missing-worker warning on `stderr`.
-- **`fuzz/`**: Added `fuzz_ipc`, `fuzz_pdf`, `fuzz_docx`, `fuzz_xlsx`, `fuzz_pptx` (9 total targets) + deterministic M4 fuzz smoke test.
+### M4 — PDF/Office Extractors, LZ4 Text Cache, Sandboxed Parser Worker & Security Hardening (`fc32b25`)
+- Pure-Rust PDF (`lopdf 0.48`), DOCX/XLSX/PPTX (`zip` + streaming `quick-xml`, **`calamine` removed** after sparse-grid OOM review finding), `LegacyOfficeExtractor`, `lode-ipc` (256 MiB bounded incremental reader), `TextCache` (`cache_<gen>.lz4` pinned in `lode_commit.json`), `lode-parser-worker` (Unix self-hardening + `catch_unwind`), `SubprocessParserSandbox` (fail-closed Windows Job Object), 9 `cargo-fuzz` targets (175/175 passing).
 
-### Verification (M4 after security review fixes)
-- `cargo fmt --all -- --check`: clean
-- `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
-- `cargo test --workspace`: **175 passed, 0 failed** (`lode-core` 9, `lode-query` 34 incl. proptest, `lode-extractors` 48 = 22 encoding + 26 doc fixtures/regressions, `lode-content-index` 26 incl. cache + verify + proptest, `lode-name-index` 13, `lode-fallback` 18, `lode-ipc` 6, `lode-engine` 17 incl. oracle + M2 + M3 + M4 real worker/timeout/crash/fuzz-smoke, `lode-cli` 4, `lode-parser-worker` 0)
-- `cargo check --target x86_64-pc-windows-msvc --workspace`: clean (0 errors, 0 warnings)
-- Workspace `unsafe` inventory:
-  - Pre-existing (2): `Mmap::map` in `lode-name-index/src/snapshot.rs` and `lode-content-index/src/segment.rs` (non-symlink regular-file checks + BLAKE3 verification + `// SAFETY:`).
-  - Added in M4 (all with `// SAFETY:` comments):
-    - `lode-parser-worker/src/main.rs` (3 Unix calls): `setrlimit(RLIMIT_FSIZE)`, `setrlimit(RLIMIT_CORE)`, Linux `prctl(PR_SET_NO_NEW_PRIVS)`.
-    - `lode-engine/src/sandbox.rs` (`#[cfg(windows)]` `win_job` module, 6 items): `Send for JobGuard`, `CloseHandle`, `CreateJobObjectW`, `mem::zeroed`, `SetInformationJobObject`, `AssignProcessToJobObject`.
-    - Zero `unsafe` in `lode-ipc`, `lode-extractors`, `lode-content-index/{cache,verify}`, `lode-engine/src/lib.rs`, `lode-cli`.
+### M5 — Windows Hardware Prototype Gate (`probes/`, `scripts/install.ps1`, `.github/workflows/probes.yml`)
+- Built as standalone workspaces (`probes/Cargo.toml` and `probes/gui-shootout/Cargo.toml`) so root `lode` remains lean and unaffected.
+- **`probes/wsl-fanotify-probe`**: Exact `WINDOWS_TESTING.md` flags (`--mode unpriv|fanotify`, `--test-dir`, `--transport none|tcp|vsock|both`), checks `inotify` sysctl limits, `fanotify_init(FAN_REPORT_DFID_NAME)`, `FAN_MARK_FILESYSTEM`, `open_by_handle_at`, loopback TCP & `AF_VSOCK` ping latency (with 2 s `SO_RCVTIMEO`/`SO_SNDTIMEO`), atomic `tempdir_in` + `create_new` cleanup under `sudo`, `bytes_returned` guard, zero `unsafe` in `File::from(fd)`. Live Linux `--mode unpriv` verified (`fanotify_init: ok`, `FAN_MARK_FILESYSTEM: EPERM` unpriv, `inotify_watch: ok`).
+- **`probes/win-transport-bench`**: Loopback `127.0.0.1` 8-byte TCP echo server (10 s read/write timeouts, bounded 100-entry connection history with aggregate totals, atomic JSON report) + `AF_HYPERV` socket-creation probe on Windows.
+- **`probes/win-mft-probe`**: Strictly read-only `CreateFileW` (`GENERIC_READ` only, `FILE_SHARE_READ|WRITE|DELETE`), pure-Rust bounds-checked `USN_RECORD_V2`/`V3` decoder (`parser.rs`, self-parenting root + cycle/depth guards, `DirAclCache`), `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_ENUM_USN_DATA` (storing directories only in `frn_map` to cap RAM), `AccessCheck` sample, `bytes_returned` bounds checks, and safe `--live-test-dir` atomic unique subdir + `create_new` + exact-file drop guard (never `remove_dir_all` on caller dir).
+- **`probes/gui-shootout/`**: `gui-win32-d2d` (Win32 `WC_LISTVIEWW` `LVS_OWNERDATA`, re-entrant-aliasing-safe `wnd_proc`), `gui-egui` (`eframe 0.36`), `gui-iced` (`iced 0.14`), uniform 10K-row `--auto-bench` JSON contract, and `gui-shootout.ps1`.
+- **`scripts/install.ps1`**: Strict PS 5.1+/7+ installer & updater with SHA-256 enforcement, single-UAC-prompt elevated stop→`msiexec`→start with `try`/`finally` restart, and same-volume portable extraction without wiping pre-existing user data.
+- **`.github/workflows/probes.yml`**: `permissions: contents: read`, builds Linux + Windows probes and bundles exact `C:\lode-probes\` layout + NUL-safe `SHA256SUMS.txt` into `lode-probes` artifact zip.
+
+### Verification (M5 after read-only safety review fixes)
+- Root `lode` workspace untouched: `cargo test --workspace` **175 passed, 0 failed**.
+- `probes/Cargo.toml`: `fmt --check` clean, `clippy --all-targets -- -D warnings` clean, `cargo test` **13 passed, 0 failed** (`win-mft-probe` 6, `win-transport-bench` 4, `wsl-fanotify-probe` 3), `x86_64-pc-windows-msvc` check & clippy `-D warnings` clean for `win-transport-bench` & `win-mft-probe`.
+- `probes/gui-shootout/Cargo.toml`: `fmt --check` clean, `clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` **21 passed, 0 failed** (7 per crate), `x86_64-pc-windows-msvc` check clean for all 3 GUI crates (`gui-win32-d2d`, `gui-egui`, `gui-iced`).
+- `.github/workflows/probes.yml`: YAML validated cleanly.
+- **Untested on real Windows**: Running `win-mft-probe.exe`, `win-transport-bench.exe`, `wsl-fanotify-probe` inside WSL2, `gui-shootout.ps1`, and `scripts/install.ps1` (`pwsh` is not installed on this Linux host).
+
+### Remaining Verification Notes (from M5 safety review)
+- `win-transport-bench` probes `AF_HYPERV` socket creation only (does not bind/listen yet — noted in `docs/WINDOWS_TESTING.md`).
+- `gui-win32-d2d` currently uses `WC_LISTVIEWW` + GDI rather than Direct2D/DirectWrite; `gui-egui`/`gui-iced` hotkey trials currently hide/show in the same tick and will be refined when real-Windows numbers are collected.
+- `scripts/install.ps1` and `gui-shootout.ps1` should be syntax/run-checked on real Windows (`pwsh`/PowerShell 5.1) before release.
 
 ---
 
@@ -68,8 +66,9 @@
 ---
 
 ## Next
-- **M5**: Windows hardware prototype gate ([WINDOWS_TESTING.md](WINDOWS_TESTING.md) — WSL2 `fanotify` → NTFS MFT/USN/ACL → GUI shootout) + PowerShell installer/updater (`scripts/install.ps1`).
-- **M6–M7**: NTFS service (`lode-ntfs-service` behind `VolumeSource` / `AclChecker`, tested on synthetic byte fixtures & disposable regular-file image on Linux) and native Linux WSL2 helper (`lode-wsl-helper`).
+- **M6**: NTFS service (`lode-ntfs-svc` + pure-Rust MFT/USN decoders tested on synthetic byte fixtures & disposable regular-file NTFS image on Linux; Windows service/pipe/ACL cross-checked and CI-verified).
+- **M7**: Native Linux WSL2 helper (`lode-wsl-helper`) + Windows bridge.
+- **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 
 ## Open Risks (Unresolved Until Real Windows Testing)
 - **R1**: Real WSL2 ext4 `fanotify` + `open_by_handle_at` + loopback TCP vs `AF_VSOCK` ([WINDOWS_TESTING.md](WINDOWS_TESTING.md) Prototype 1).

@@ -44,11 +44,13 @@ $distro = "<YOUR_RUNNING_DISTRO>"  # e.g. Ubuntu
 $probe  = "C:\lode-probes\wsl-fanotify-probe"
 $winOut = "C:\lode-probes\results\probe1-wsl.json"
 
-# 1. Start the tiny Windows echo/receiver in background (listens on loopback + vsock)
+# 1. Start the tiny Windows TCP echo receiver + AF_HYPERV socket-support probe in background
 $srv = Start-Process -FilePath "C:\lode-probes\win-transport-bench.exe" `
   -ArgumentList "--out `"$winOut`"" -PassThru
 
 # 2. Copy and run Linux probe inside the already-running distro
+# Note: win-transport-bench echoes TCP pings on 127.0.0.1:47391 and probes AF_HYPERV socket
+# creation only; `--transport both` will record whether AF_VSOCK connects (expected fail until M7 listener).
 $wslProbe = wsl -d $distro -- wslpath -u "$probe"
 wsl -d $distro -- sh -c "cp '$wslProbe' /tmp/wsl-fanotify-probe && chmod +x /tmp/wsl-fanotify-probe && /tmp/wsl-fanotify-probe --mode unpriv"
 wsl -d $distro -- sudo /tmp/wsl-fanotify-probe --mode fanotify --test-dir /tmp/lode-probe --transport both

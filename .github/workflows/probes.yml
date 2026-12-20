@@ -1,0 +1,98 @@
+name: Build Probes
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "probes/**"
+      - ".github/workflows/probes.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-wsl-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: probes
+      - name: Test wsl-fanotify-probe
+        run: cargo test --manifest-path probes/Cargo.toml -p wsl-fanotify-probe
+      - name: Build wsl-fanotify-probe (release)
+        run: cargo build --manifest-path probes/Cargo.toml --release -p wsl-fanotify-probe
+      - name: Upload WSL probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsl-probe
+          path: probes/target/release/wsl-fanotify-probe
+          if-no-files-found: error
+
+  build-windows-probes:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            probes
+            probes/gui-shootout
+      - name: Test Windows CLI probes
+        run: cargo test --manifest-path probes/Cargo.toml -p win-transport-bench -p win-mft-probe
+      - name: Build Windows CLI probes (release)
+        run: cargo build --manifest-path probes/Cargo.toml --release -p win-transport-bench -p win-mft-probe
+      - name: Test GUI shootout workspace
+        run: cargo test --manifest-path probes/gui-shootout/Cargo.toml --workspace
+      - name: Build GUI shootout binaries (release)
+        run: cargo build --manifest-path probes/gui-shootout/Cargo.toml --release --workspace
+      - name: Stage Windows probe binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/win-stage/gui | Out-Null
+          Copy-Item probes/target/release/win-transport-bench.exe dist/win-stage/
+          Copy-Item probes/target/release/win-mft-probe.exe dist/win-stage/
+          Copy-Item probes/gui-shootout/target/release/gui-win32-d2d.exe dist/win-stage/gui/
+          Copy-Item probes/gui-shootout/target/release/gui-egui.exe dist/win-stage/gui/
+          Copy-Item probes/gui-shootout/target/release/gui-iced.exe dist/win-stage/gui/
+      - name: Upload Windows probe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-probes
+          path: dist/win-stage/
+          if-no-files-found: error
+
+  bundle-probes:
+    runs-on: ubuntu-latest
+    needs: [build-wsl-probe, build-windows-probes]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download WSL probe
+        uses: actions/download-artifact@v4
+        with:
+          name: wsl-probe
+          path: dist/lode-probes
+      - name: Download Windows probes
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-probes
+          path: dist/lode-probes
+      - name: Assemble C:\lode-probes layout and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          chmod +x dist/lode-probes/wsl-fanotify-probe
+          cp probes/gui-shootout/gui-shootout.ps1 dist/lode-probes/
+          cd dist/lode-probes
+          find . -type f ! -name 'SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload lode-probes bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: lode-probes
+          path: dist/lode-probes/
+          if-no-files-found: error
