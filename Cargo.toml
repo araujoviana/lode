@@ -15,8 +15,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/tideman/lode"
-authors = ["Lode Contributors"]
 
 [workspace.dependencies]
 lode-core = { path = "crates/lode-core" }

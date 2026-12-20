@@ -13,7 +13,7 @@ lode-name-index = { workspace = true }
 lode-content-index = { workspace = true }
 lode-fallback = { workspace = true }
 rayon = { workspace = true }
-regex = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

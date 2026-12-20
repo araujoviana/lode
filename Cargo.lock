@@ -225,7 +225,6 @@ version = "0.1.0"
 dependencies = [
  "lode-core",
  "memchr",
- "rayon",
  "regex",
 ]
 
@@ -248,7 +247,7 @@ dependencies = [
  "lode-name-index",
  "lode-query",
  "rayon",
- "regex",
+ "serde",
  "tempfile",
 ]
 
