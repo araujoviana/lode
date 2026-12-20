@@ -1,0 +1,19 @@
+[package]
+name = "lode-parser-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sandboxed low-privilege document parser worker process for Lode"
+
+[[bin]]
+name = "lode-parser-worker"
+path = "src/main.rs"
+
+[dependencies]
+lode-core = { workspace = true }
+lode-extractors = { workspace = true }
+lode-ipc = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
