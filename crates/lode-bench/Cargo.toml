@@ -1,0 +1,32 @@
+[package]
+name = "lode-bench"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "Synthetic corpus generator, benchmark harness, and parity checker for Lode"
+
+[[bin]]
+name = "lode-bench"
+path = "src/main.rs"
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { workspace = true }
+lode-content-index = { workspace = true }
+lode-core = { workspace = true }
+lode-engine = { workspace = true }
+lode-fallback = { workspace = true }
+lode-name-index = { workspace = true }
+lode-query = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+tempfile = { workspace = true }

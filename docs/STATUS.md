@@ -34,6 +34,18 @@
 - **`scripts/install.ps1`**: Strict PS 5.1+/7+ installer & updater with SHA-256 enforcement, single-UAC-prompt elevated stop→`msiexec`→start with `try`/`finally` restart, and same-volume portable extraction without wiping pre-existing user data.
 - **`.github/workflows/probes.yml`**: `permissions: contents: read`, builds Linux + Windows probes and bundles exact `C:\lode-probes\` layout + NUL-safe `SHA256SUMS.txt` into `lode-probes` artifact zip.
 
+### M10 — Reproducible Benchmarks (`crates/lode-bench`, Criterion, CI, Docs)
+- **`crates/lode-bench/`**:
+  - `corpus.rs`: Deterministic `SplitMix64` generator with `Smoke` (1K names / 4 MiB), `Medium` (100K / 512 MiB), and `Full` (1M / 10 GiB) presets, sharded directories (≤1,000 files/dir), Unicode names, valid minimal PDF 1.4 / DOCX / XLSX / PPTX documents with known needles, binary/corrupt noise, and loop-safe BLAKE3 metadata + 256-byte prefix hash (`corpus_manifest.json`).
+  - `stats.rs`: nearest-rank `p50`/`p95`/`p99` `LatencyStats`, non-following `dir_size_bytes`, and `EnvironmentInfo::detect` (`headline_eligible = cfg!(windows) && physical_windows` — never `true` on Linux/CI).
+  - `competitors.rs`: `rg` (ripgrep) runner with `--glob` exclusions for non-text/Office files, 1 unmeasured warmup, subprocess-spawn disclosure, and exact relative-path parity checker; probe-only availability checks for `tgrep` and `es.exe` (Everything CLI).
+  - `runner.rs` & `report.rs`: Full vs Portable separate runs, cold engine reopen vs warm runs (1 unmeasured warmup), cross-mode parity enforcement under `strict_parity`, `results.json` + `REPORT.md` with mandatory `NON-HEADLINE RUN` banner, `BLAKE3 Prefix-256 Hash` label, explicit **Where Lode Loses** section (always listing unavailable/probe-only competitors).
+  - `benches/hot_paths.rs`: Criterion micro-benchmarks (`query_parse`, `varint_intersect`, `name_query_10k`, `content_trigram_candidates`).
+- **Workflow & docs**: `.github/workflows/bench.yml` (smoke + Criterion regression check, non-headline artifact) and `docs/BENCHMARKS.md` (exact reproduction steps, methodology caveats, honest *pending physical Windows PC* headline table).
+- **Verification (M10 after independent methodology review fixes)**: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` **275 passed, 0 failed** (`lode-bench`: 12/12 re-verified after fixes), `cargo check --target x86_64-pc-windows-msvc --workspace` clean, `cargo clippy --target x86_64-pc-windows-msvc -p lode-bench -- -D warnings` clean, `cargo bench -p lode-bench --bench hot_paths -- --test` clean.
+- **Untested / pending for real Windows headline run**: Physical Windows PC execution of `--preset full`, wiring `Full` mode benchmark to `StreamNtfsSource` when `lode-ntfs-svc` is running, and full execution/parity adapters for `es.exe` (Everything) and `tgrep`.
+- **Deferred from M10 review**: Negative `strict_parity` failure unit test, multi-shard (>1,000 files) corpus test, `BenchLoss` end-to-end test, combined `cold_open + cold_query` metric, and purging `full_*` scratch indexes before `portable_*` on 10 GiB runs.
+
 ### M8 — Opt-In Network Folders & Portable Mode Parity
 - **`crates/lode-fallback/src/network.rs`**: `NetworkFolderConfig`, `NetworkFolderState`, deterministic `NetworkRescanScheduler` (exponential backoff, clamping on `add_folder` & `from_states`), `NetworkPathProbe`, `MockNetworkProbe`, `FsNetworkProbe` (timeout-bounded with per-path dedup + `MAX_INFLIGHT_NETWORK_PROBES=8` cap to avoid unbounded detached threads on hung mounts), `is_unc_path`, and `walk_network_folder` (`SourceKind::Network`).
 - **`crates/lode-core/src/fs_util.rs`**: Added Windows `FILE_ATTRIBUTE_REPARSE_POINT` check to `ensure_private_dir` so junctions/symlinks are refused on Windows too.
@@ -111,10 +123,9 @@
 ---
 
 ## Next
-- **M10**: Reproducible benchmark suite (`crates/lode-bench` + Criterion micro-benchmarks + `.github/workflows/bench.yml`) — deterministic 1M-name & 10 GB mixed-content generators, parity checks, JSON + Markdown reporting.
 - **M11 (non-GUI prep)**: `packaging/wix/Package.wxs`, `.github/workflows/release.yml`, `README.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`.
 - **M9 (gated)**: Windows GUI & tray UX remains gated on real-Windows M5 shootout results (`win32-d2d` vs `egui` vs `iced` and process model).
-- **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
+- **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml` + `bench.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 
 ## Open Risks (Unresolved Until Real Windows Testing)
 - **R1**: Real WSL2 ext4 `fanotify` + `open_by_handle_at` + loopback TCP vs `AF_VSOCK` ([WINDOWS_TESTING.md](WINDOWS_TESTING.md) Prototype 1).

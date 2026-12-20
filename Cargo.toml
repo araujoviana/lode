@@ -13,6 +13,7 @@ members = [
     "crates/lode-engine",
     "crates/lode-cli",
     "crates/lode-wsl-helper",
+    "crates/lode-bench",
 ]
 
 [workspace.package]

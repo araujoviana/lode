@@ -1,0 +1,47 @@
+name: Benchmarks
+
+# CI runs smoke-scale benchmarks and Criterion micro-benchmarks to catch
+# regressions and verify parity/reporting logic. CI runners are virtualized
+# and noisy — headline performance numbers come ONLY from a documented
+# physical Windows PC (see docs/BENCHMARKS.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate smoke corpus
+        run: cargo run --release -p lode-bench -- gen --out target/bench-smoke/corpus --preset smoke
+      - name: Run smoke benchmark suite (non-headline)
+        run: >
+          cargo run --release -p lode-bench -- run
+          --corpus target/bench-smoke/corpus
+          --out target/bench-smoke/out
+          --work-dir target/bench-smoke/work
+          --cold-runs 2
+          --warm-runs 5
+      - name: Upload smoke benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: lode-bench-smoke-linux
+          path: |
+            target/bench-smoke/out/results.json
+            target/bench-smoke/out/REPORT.md
+          retention-days: 14
+      - name: Run Criterion micro-benchmarks (quick regression check)
+        run: cargo bench -p lode-bench --bench hot_paths -- --quick
