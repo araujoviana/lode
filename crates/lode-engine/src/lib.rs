@@ -2,6 +2,7 @@
 
 pub mod ntfs;
 pub mod sandbox;
+pub mod wsl;
 
 use std::collections::HashSet;
 use std::fs;
@@ -35,6 +36,12 @@ use serde::{Deserialize, Serialize};
 pub use ntfs::connect_ntfs_pipe;
 pub use ntfs::{CatchUpOutcome, StreamNtfsSource, VolumeIndexSummary};
 pub use sandbox::{InProcessParserSandbox, SubprocessParserSandbox};
+#[cfg(windows)]
+pub use wsl::PassiveWslProbe;
+pub use wsl::{
+    MockWslProbe, WslBridgeConfig, WslBridgeServer, WslDistroProbe, WslSessionSummary,
+    WslTcpListener, wsl_display_path, wsl_root_path,
+};
 
 const COMMIT_MANIFEST_FILE: &str = "lode_commit.json";
 const COMMIT_MANIFEST_VERSION: u32 = 1;
@@ -1567,6 +1574,9 @@ impl Engine {
                 let matches = match self.text_cache.get_document(doc_id, max_decompressed) {
                     Ok(Some(doc)) => matcher.verify_document(&doc, max_matches),
                     Ok(None) => {
+                        if meta.source_kind == SourceKind::Wsl {
+                            return None;
+                        }
                         let doc = self.extract_file_document(&meta.path, &meta.ext).ok()?;
                         matcher.verify_document(&doc, max_matches)
                     }

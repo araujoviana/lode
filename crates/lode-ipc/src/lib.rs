@@ -1,4 +1,5 @@
 pub mod ntfs;
+pub mod wsl;
 
 use std::io::{ErrorKind, Read, Write};
 

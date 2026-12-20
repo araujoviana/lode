@@ -1,0 +1,23 @@
+[package]
+name = "lode-wsl-helper"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "Native Linux filesystem walker and watcher helper for Lode WSL2 integration"
+
+[dependencies]
+lode-core = { workspace = true }
+lode-ipc = { workspace = true }
+lode-fallback = { workspace = true }
+lode-extractors = { workspace = true }
+clap = { workspace = true }
+notify = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

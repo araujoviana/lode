@@ -34,6 +34,25 @@
 - **`scripts/install.ps1`**: Strict PS 5.1+/7+ installer & updater with SHA-256 enforcement, single-UAC-prompt elevated stop→`msiexec`→start with `try`/`finally` restart, and same-volume portable extraction without wiping pre-existing user data.
 - **`.github/workflows/probes.yml`**: `permissions: contents: read`, builds Linux + Windows probes and bundles exact `C:\lode-probes\` layout + NUL-safe `SHA256SUMS.txt` into `lode-probes` artifact zip.
 
+### M7 — Native WSL2 Helper (`lode-wsl-helper`) & Windows Bridge
+- **`crates/lode-ipc/src/wsl.rs`**: Framed WSL wire protocol (`MSG_WSL_HELLO=20`, `MSG_WSL_AUTH_RESULT=21`, `MSG_WSL_HELPER_MSG=22`, `MSG_WSL_BRIDGE_CMD=23`, `MSG_WSL_RAW_DOC=24`), strict size/count caps, `constant_time_eq`, `validate_distro_name`, `validate_linux_path` (rejecting `.`/`..` traversal & control chars), `validate_token`, and zero-base64 binary `WslRawDocument` framing.
+- **`crates/lode-wsl-helper/`** (Linux binary + non-Linux stub so `x86_64-pc-windows-msvc` stays green):
+  - `cursor.rs`: atomic cursor persistence with symlink rejection and bounded load.
+  - `privilege.rs`: `read_token_file` (`O_NOFOLLOW | O_NONBLOCK` on Linux, `fstat` `0600` & root-owner check, symlink rejection) and `drop_privileges(uid, gid)` (rejects `0`, calls `setgroups`/`setresgid`/`setresuid`, verifies `getresuid`/`getresgid`).
+  - `walker.rs`: native parallel walk, symlink non-descent, virtual mount excludes, `ExclusionRules`, Unix `inode`/`dev`.
+  - `watcher.rs`: pure-Rust bounds-checked `parse_fanotify_buffer`, `FanotifyWatcher` (handles `FAN_Q_OVERFLOW` → `RescanRequired` and coalesced delete+upsert masks), `InotifyWatcher` (`notify 9`), and `WslWatcher` auto-fallback.
+  - `client.rs`: `run_session` / `run_tcp_session` (with `ReaderThreadGuard` shutdown+join), `WslRawDocument` fallback when JSON-escaped text exceeds `MAX_WSL_BATCH_BYTES`, and root/exclusion/traversal confinement on `RequestFileBytes`.
+  - `templates.rs`: hardened systemd unit generator (required `--root`, `%` escaping, `ExecStart=` prefix rejection, `user` validation, `ReadWritePaths=`), idempotent `wsl.conf` add/remove (handling inline `#` comments & rejecting newlines), and strict POSIX uninstall script.
+- **`crates/lode-engine/src/wsl.rs` & `lib.rs`**:
+  - `wsl_root_path`, `wsl_display_path`, `map_wsl_display_path` (skipping valid Linux filenames with `\` without aborting the session).
+  - Passive `WslDistroProbe` (`MockWslProbe` + Windows `PassiveWslProbe` running `wsl.exe --list --running --quiet` only, never booting stopped distros) + UTF-16LE/UTF-8 decoder.
+  - `WslBridgeServer` (case-insensitive distro auth preserving display name, dummy constant-time compare for unknown distros, generic `"unauthorized"` rejection, `WslTcpListener` handshake/idle read timeouts, stale marking on unexpected disconnect).
+  - Critical `Engine::search` guard: returns `None` on `text_cache` miss for `SourceKind::Wsl` so queries never touch `\\wsl.localhost`.
+- **Integration & fuzz**: `crates/lode-engine/tests/m7_wsl_integration.rs` (2 loopback TCP tests incl. auth rejection, text + PDF sandbox forwarding, renames/deletes, stale-while-stopped lifecycle) and `fuzz/fuzz_targets/fuzz_wsl_ipc.rs`.
+- **Verification (M7 after independent security review fixes)**: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` **246 passed, 0 failed**, `cargo check --target x86_64-pc-windows-msvc --workspace` clean, `cargo clippy --target x86_64-pc-windows-msvc -p lode-ipc -p lode-engine -p lode-wsl-helper -- -D warnings` clean (minor manifest advisory: `clap` unused on non-Linux target in `lode-wsl-helper`).
+- **Untested on real Windows / WSL2**: Real `wsl.exe --list --running --quiet`, real `fanotify` as root inside WSL2, TCP vs `AF_VSOCK` transport choice, and `< 1 s` live edit latency across a real WSL2 VM.
+- **Deferred from M7 review**: `InotifyWatcher` applying `DEFAULT_VIRTUAL_EXCLUDES` when watching `/`; pre-auth/post-auth separate `max_bytes` cap in `run_session_loop` (`MSG_WSL_HELPER_MSG` 8 MiB vs `MSG_WSL_RAW_DOC` 64 MiB); end-to-end test for full-duplex `RequestRescan`/`RequestFileBytes` and `fuzz_wsl_ipc` exercising framed `authenticate_stream`.
+
 ### M6 — Privileged NTFS Reader Service & Engine Adapter
 - **`crates/lode-ipc/src/ntfs.rs`**: Framed wire protocol (`MSG_NTFS_REQUEST=10`, `MSG_NTFS_RESPONSE=11`, `\\.\pipe\lode-ntfs-v1`, `MAX_NTFS_REQUEST_BYTES=16 KiB`, `MAX_NTFS_BATCH_RECORDS=16_384`, decimal-string `u128_serde` FRNs).
 - **`crates/lode-ntfs-svc/`**:
@@ -77,7 +96,7 @@
 ---
 
 ## Next
-- **M7**: Native Linux WSL2 helper (`lode-wsl-helper`) + Windows bridge.
+- **M8**: Opt-in network folders (`lode-fallback` scheduler + disconnect backoff) & portable mode parity (`lode-engine` mode detection + `lode-cli`).
 - **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 
 ## Open Risks (Unresolved Until Real Windows Testing)

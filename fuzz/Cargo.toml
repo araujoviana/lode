@@ -18,6 +18,7 @@ lode-ipc = { path = "../crates/lode-ipc" }
 lode-name-index = { path = "../crates/lode-name-index" }
 lode-ntfs-svc = { path = "../crates/lode-ntfs-svc" }
 lode-query = { path = "../crates/lode-query" }
+lode-wsl-helper = { path = "../crates/lode-wsl-helper" }
 tempfile = "3"
 
 [[bin]]
@@ -73,4 +74,9 @@ doc = false
 [[bin]]
 name = "fuzz_usn"
 path = "fuzz_targets/fuzz_usn.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wsl_ipc"
+path = "fuzz_targets/fuzz_wsl_ipc.rs"
 doc = false

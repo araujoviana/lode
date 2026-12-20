@@ -711,6 +711,7 @@ dependencies = [
  "lode-name-index",
  "lode-ntfs-svc",
  "lode-query",
+ "lode-wsl-helper",
  "rayon",
  "serde",
  "serde_json",
@@ -797,6 +798,22 @@ dependencies = [
  "regex",
  "regex-syntax",
  "serde",
+]
+
+[[package]]
+name = "lode-wsl-helper"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "lode-core",
+ "lode-extractors",
+ "lode-fallback",
+ "lode-ipc",
+ "notify",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
