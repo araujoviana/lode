@@ -130,6 +130,7 @@ fn single_commit_manifest_persists_exclusions_and_compacts_segments() {
     let mut engine = Engine::open_or_create(cfg).unwrap();
     engine.index_folder(corpus.path()).unwrap();
     engine.save().unwrap();
+    drop(engine);
     assert!(idx_dir.path().join("lode_commit.json").exists());
 
     // Leave an orphan versioned snapshot behind.
@@ -165,6 +166,7 @@ fn single_commit_manifest_persists_exclusions_and_compacts_segments() {
     );
 
     // Purge cleans commit manifest & versioned snapshots cleanly.
+    drop(reopened);
     Engine::purge_index_dir(idx_dir.path()).unwrap();
     assert!(!idx_dir.path().join("lode_commit.json").exists());
     assert!(!idx_dir.path().join("content").exists());

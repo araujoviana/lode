@@ -122,6 +122,7 @@ fn real_worker_indexes_documents_persists_cache_and_records_skip_reasons() {
     );
 
     engine.save().unwrap();
+    drop(engine);
     let cache_path = index_dir.join("content").join("cache_0.lz4");
     assert!(
         cache_path.is_file(),
@@ -176,6 +177,7 @@ fn real_worker_indexes_documents_persists_cache_and_records_skip_reasons() {
         MatchLocation::PptxSlide { slide: 10 }
     );
 
+    drop(reopened);
     Engine::purge_index_dir(&index_dir).unwrap();
     assert!(
         !cache_path.exists(),

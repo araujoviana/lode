@@ -1386,6 +1386,7 @@ mod tests {
         idx.index_text(DocId(1), "alpha beta gamma");
         idx.index_text(DocId(2), "beta gamma delta");
         idx.flush(&seg_dir).unwrap();
+        drop(idx);
 
         // Corrupt postings.bin
         let postings_path = seg_dir.join("seg_0/postings.bin");
@@ -1468,6 +1469,7 @@ mod tests {
         let mut idx = ContentIndex::new();
         idx.index_text(DocId(1), "survives crash cleanly");
         idx.flush(&seg_dir).unwrap();
+        drop(idx);
 
         // Simulate crash leaving behind an unreferenced half-written seg_99/
         let orphan = seg_dir.join("seg_99");
