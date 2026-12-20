@@ -709,6 +709,7 @@ dependencies = [
  "lode-fallback",
  "lode-ipc",
  "lode-name-index",
+ "lode-ntfs-svc",
  "lode-query",
  "rayon",
  "serde",

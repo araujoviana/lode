@@ -1,5 +1,6 @@
 //! Search and indexing coordinator for Lode.
 
+pub mod ntfs;
 pub mod sandbox;
 
 use std::collections::HashSet;
@@ -15,9 +16,10 @@ use lode_content_index::{
     DEFAULT_MAX_DECOMPRESSED_DOC_BYTES, TextCache,
 };
 use lode_core::{
-    AlwaysAcPowerMonitor, ChangeEvent, Checkpoint, ContentHit, DocId, ExtractedDocument, LodeError,
-    ParserLimits, ParserSandbox, PowerMonitor, PowerStatus, Result, SearchResponse, SkipReason,
-    SkippedEntry, SourceId, SourceKind, atomic_write_file, ensure_private_dir,
+    AclChecker, AllowAllAclChecker, AlwaysAcPowerMonitor, CatchUpResult, ChangeEvent, Checkpoint,
+    ContentHit, DocId, ExtractedDocument, LodeError, ParserLimits, ParserSandbox, PowerMonitor,
+    PowerStatus, Result, SearchResponse, SkipReason, SkippedEntry, SourceId, SourceKind,
+    VolumeSource, atomic_write_file, ensure_private_dir,
 };
 use lode_extractors::{ExtractorRegistry, is_structured_doc_ext};
 use lode_fallback::{
@@ -29,6 +31,9 @@ use lode_query::{QueryOptions, QueryTerm, build_query_plan, parse_query};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+pub use ntfs::connect_ntfs_pipe;
+pub use ntfs::{CatchUpOutcome, StreamNtfsSource, VolumeIndexSummary};
 pub use sandbox::{InProcessParserSandbox, SubprocessParserSandbox};
 
 const COMMIT_MANIFEST_FILE: &str = "lode_commit.json";
@@ -229,6 +234,27 @@ fn scope_to_wire(scope: ExcludeScope) -> PersistedScope {
     match scope {
         ExcludeScope::All => PersistedScope::All,
         ExcludeScope::ContentOnly => PersistedScope::ContentOnly,
+    }
+}
+
+fn acl_allows(acl: &dyn AclChecker, path: &Path, is_dir: bool) -> bool {
+    let path_str = path.to_string_lossy();
+    let allowed = if is_dir {
+        acl.can_list_dir(&path_str)
+    } else {
+        acl.can_read_file(&path_str)
+    };
+    matches!(allowed, Ok(true))
+}
+
+fn volume_key(label: &str) -> String {
+    let trimmed = label.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    match bytes {
+        [letter] | [letter, b':'] if letter.is_ascii_alphabetic() => {
+            (letter.to_ascii_uppercase() as char).to_string()
+        }
+        _ => label.to_string(),
     }
 }
 
@@ -582,6 +608,15 @@ impl Engine {
             .map(SourceId)
     }
 
+    fn find_volume_root(&self, volume_label: &Path) -> Option<SourceId> {
+        let key = volume_key(&volume_label.to_string_lossy());
+        self.roots
+            .iter()
+            .position(|r| volume_key(&r.to_string_lossy()) == key)
+            .and_then(|idx| u16::try_from(idx).ok())
+            .map(SourceId)
+    }
+
     pub fn index_folder(&mut self, root: &Path) -> Result<IndexSummary> {
         let t0 = Instant::now();
         let (source_id, is_reindex) = match self.find_existing_root(root) {
@@ -696,34 +731,268 @@ impl Engine {
         })
     }
 
+    fn upsert_checkpoint(&mut self, cp: Checkpoint) {
+        if let Some(existing) = self
+            .checkpoints
+            .iter_mut()
+            .find(|c| c.volume_id == cp.volume_id)
+        {
+            *existing = cp;
+        } else {
+            self.checkpoints.push(cp);
+        }
+    }
+
+    pub fn checkpoints(&self) -> &[Checkpoint] {
+        &self.checkpoints
+    }
+
+    fn find_checkpoint(&self, volume_label: &Path) -> Option<Checkpoint> {
+        let target_key = volume_key(&volume_label.to_string_lossy());
+        self.checkpoints
+            .iter()
+            .find(|cp| volume_key(&cp.volume_id) == target_key)
+            .cloned()
+    }
+
+    fn remove_indexed_path(&mut self, source_id: SourceId, path: &Path) -> usize {
+        let removed = self.names.remove_path(source_id, path);
+        if !removed.is_empty() {
+            self.contents.remove_docs(&removed);
+            for &rid in &removed {
+                self.text_cache.remove(rid);
+            }
+        }
+        removed.len()
+    }
+
+    /// Indexes a volume via `source` while enforcing `acl` defensively (fail closed).
+    pub fn index_volume(
+        &mut self,
+        volume_label: &Path,
+        source: &mut dyn VolumeSource,
+        acl: &dyn AclChecker,
+    ) -> Result<VolumeIndexSummary> {
+        let t0 = Instant::now();
+        let (source_id, is_reindex) = match self.find_volume_root(volume_label) {
+            Some(id) => (id, true),
+            None => {
+                let id =
+                    SourceId(u16::try_from(self.roots.len()).map_err(|_| {
+                        LodeError::Other("too many indexed roots (max 65535)".into())
+                    })?);
+                (id, false)
+            }
+        };
+
+        let mut records = Vec::new();
+        let checkpoint = source.snapshot(&mut |mut rec| {
+            rec.source_id = source_id;
+            records.push(rec);
+            Ok(())
+        })?;
+
+        // Only register root after snapshot succeeds so failed scans never pollute commit manifest.
+        if !is_reindex {
+            self.roots.push(volume_label.to_path_buf());
+        }
+
+        let skip_start = self.total_skipped;
+        let mut acl_denied = 0usize;
+        let mut visible = Vec::with_capacity(records.len());
+        for rec in records {
+            if !acl_allows(acl, &rec.path, rec.is_dir) {
+                acl_denied += 1;
+                continue;
+            }
+            visible.push(rec);
+        }
+
+        if is_reindex {
+            let seen_paths: HashSet<PathBuf> = visible.iter().map(|r| r.path.clone()).collect();
+            for (old_id, old_path) in self.names.source_doc_ids(source_id) {
+                if !seen_paths.contains(&old_path) {
+                    let removed = self.names.remove_path(source_id, &old_path);
+                    self.contents.remove_doc(old_id);
+                    self.text_cache.remove(old_id);
+                    self.contents.remove_docs(&removed);
+                    for &rid in &removed {
+                        self.text_cache.remove(rid);
+                    }
+                }
+            }
+        }
+
+        let mut content_docs = 0usize;
+        let mut paused = false;
+        for rec in &visible {
+            if rec.is_dir || rec.is_reparse {
+                self.names.upsert_record(rec);
+                continue;
+            }
+            let excluded = matches!(
+                self.config.exclusions.match_path(&rec.path),
+                Some(ExcludeScope::ContentOnly | ExcludeScope::All)
+            );
+            if excluded {
+                let (old_id, _doc_id) = self.names.upsert_record(rec);
+                if let Some(prev) = old_id {
+                    self.contents.remove_doc(prev);
+                    self.text_cache.remove(prev);
+                }
+                self.record_skip(SkippedEntry {
+                    path: rec.path.clone(),
+                    reason: SkipReason::ExcludedByRule,
+                    detail: Some("content excluded by rule".into()),
+                });
+                continue;
+            }
+            if self.should_pause_background() {
+                paused = true;
+                if self.names.doc_id_for_path(source_id, &rec.path).is_none() {
+                    self.names.insert_record(rec);
+                }
+                continue;
+            }
+            let (old_id, doc_id) = self.names.upsert_record(rec);
+            if let Some(prev) = old_id {
+                self.contents.remove_doc(prev);
+                self.text_cache.remove(prev);
+            }
+            let ext = Self::ext_of(&rec.path);
+            let doc = match self.extract_file_document(&rec.path, &ext) {
+                Ok(d) => d,
+                Err((reason, detail)) => {
+                    self.record_skip(SkippedEntry {
+                        path: rec.path.clone(),
+                        reason,
+                        detail,
+                    });
+                    continue;
+                }
+            };
+            self.contents.index_text(doc_id, &doc.text);
+            if is_structured_doc_ext(&ext) || !doc.spans.is_empty() {
+                self.text_cache.insert_document(doc_id, &doc);
+            }
+            content_docs += 1;
+        }
+
+        self.upsert_checkpoint(checkpoint.clone());
+        Ok(VolumeIndexSummary {
+            volume: volume_label.to_path_buf(),
+            total_records: visible.len(),
+            files_indexed_content: content_docs,
+            files_skipped: self.total_skipped.saturating_sub(skip_start),
+            acl_denied,
+            used_fallback: false,
+            paused,
+            checkpoint: Some(checkpoint),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Attempts incremental catch-up from the saved checkpoint for `volume_label`,
+    /// falling back to a full volume rescan if no checkpoint exists or the source
+    /// reports `RescanRequired`.
+    pub fn catch_up_volume(
+        &mut self,
+        volume_label: &Path,
+        source: &mut dyn VolumeSource,
+        acl: &dyn AclChecker,
+    ) -> Result<CatchUpOutcome> {
+        let Some(source_id) = self.find_volume_root(volume_label) else {
+            let reason = "no saved checkpoint".to_string();
+            let summary = self.index_volume(volume_label, source, acl)?;
+            return Ok(CatchUpOutcome::Rescanned { reason, summary });
+        };
+        let Some(cp) = self.find_checkpoint(volume_label) else {
+            let reason = "no saved checkpoint".to_string();
+            let summary = self.index_volume(volume_label, source, acl)?;
+            return Ok(CatchUpOutcome::Rescanned { reason, summary });
+        };
+
+        let mut events = Vec::new();
+        match source.changes_since(&cp, &mut |mut ev| {
+            match &mut ev {
+                ChangeEvent::Upsert(rec) => rec.source_id = source_id,
+                ChangeEvent::Rename { new_record, .. } => new_record.source_id = source_id,
+                ChangeEvent::Delete { .. } | ChangeEvent::SecurityChanged { .. } => {}
+            }
+            events.push(ev);
+            Ok(())
+        })? {
+            CatchUpResult::UpToDate(new_cp) => {
+                let summary = self.apply_changes_with_acl(&events, acl)?;
+                self.upsert_checkpoint(new_cp.clone());
+                Ok(CatchUpOutcome::UpToDate {
+                    checkpoint: new_cp,
+                    summary,
+                })
+            }
+            CatchUpResult::RescanRequired { reason } => {
+                let summary = self.index_volume(volume_label, source, acl)?;
+                Ok(CatchUpOutcome::Rescanned { reason, summary })
+            }
+        }
+    }
+
+    /// Indexes a volume using `source`, transparently falling back to
+    /// [`Self::index_folder`] when the privileged NTFS service is unavailable.
+    pub fn index_volume_or_fallback(
+        &mut self,
+        root: &Path,
+        source: &mut dyn VolumeSource,
+        acl: &dyn AclChecker,
+    ) -> Result<VolumeIndexSummary> {
+        match self.index_volume(root, source, acl) {
+            Ok(summary) => Ok(summary),
+            Err(err) if ntfs::is_service_unavailable_error(&err) => {
+                let fallback = self.index_folder(root)?;
+                Ok(VolumeIndexSummary {
+                    volume: fallback.root,
+                    total_records: fallback.total_records,
+                    files_indexed_content: fallback.files_indexed_content,
+                    files_skipped: fallback.files_skipped,
+                    acl_denied: 0,
+                    used_fallback: true,
+                    paused: fallback.paused,
+                    checkpoint: None,
+                    elapsed_ms: fallback.elapsed_ms,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Applies incremental change events (e.g. from `NotifyWatcher`) to both
     /// name and content indexes. Name updates always proceed even when
     /// background content extraction is paused for battery or foreground yield.
     pub fn apply_changes(&mut self, events: &[ChangeEvent]) -> Result<ApplySummary> {
+        self.apply_changes_with_acl(events, &AllowAllAclChecker)
+    }
+
+    /// Applies incremental change events while enforcing `acl` defensively on
+    /// `Upsert`, `Rename`, and `SecurityChanged` events (fail closed).
+    pub fn apply_changes_with_acl(
+        &mut self,
+        events: &[ChangeEvent],
+        acl: &dyn AclChecker,
+    ) -> Result<ApplySummary> {
         let mut summary = ApplySummary::default();
         for ev in events {
             match ev {
                 ChangeEvent::Delete { path } => {
                     for idx in 0..self.roots.len() {
                         let sid = SourceId(idx as u16);
-                        let removed = self.names.remove_path(sid, path);
-                        if !removed.is_empty() {
-                            self.contents.remove_docs(&removed);
-                            for &rid in &removed {
-                                self.text_cache.remove(rid);
-                            }
-                            summary.deleted += removed.len();
-                        }
+                        summary.deleted += self.remove_indexed_path(sid, path);
                     }
                 }
                 ChangeEvent::Upsert(rec) => {
-                    if self.config.exclusions.match_path(&rec.path) == Some(ExcludeScope::All) {
-                        let removed = self.names.remove_path(rec.source_id, &rec.path);
-                        self.contents.remove_docs(&removed);
-                        for &rid in &removed {
-                            self.text_cache.remove(rid);
-                        }
-                        summary.deleted += removed.len();
+                    if !acl_allows(acl, &rec.path, rec.is_dir)
+                        || self.config.exclusions.match_path(&rec.path) == Some(ExcludeScope::All)
+                    {
+                        summary.deleted += self.remove_indexed_path(rec.source_id, &rec.path);
                         continue;
                     }
                     let (old_id, doc_id) = self.names.upsert_record(rec);
@@ -743,19 +1012,13 @@ impl Engine {
                     old_path,
                     new_record,
                 } => {
-                    if self.config.exclusions.match_path(&new_record.path)
-                        == Some(ExcludeScope::All)
+                    if !acl_allows(acl, &new_record.path, new_record.is_dir)
+                        || self.config.exclusions.match_path(&new_record.path)
+                            == Some(ExcludeScope::All)
                     {
-                        let removed_old = self.names.remove_path(new_record.source_id, old_path);
-                        let removed_new = self
-                            .names
-                            .remove_path(new_record.source_id, &new_record.path);
-                        self.contents.remove_docs(&removed_old);
-                        self.contents.remove_docs(&removed_new);
-                        for &rid in removed_old.iter().chain(removed_new.iter()) {
-                            self.text_cache.remove(rid);
-                        }
-                        summary.deleted += removed_old.len() + removed_new.len();
+                        summary.deleted += self.remove_indexed_path(new_record.source_id, old_path);
+                        summary.deleted +=
+                            self.remove_indexed_path(new_record.source_id, &new_record.path);
                         continue;
                     }
                     let rename =
@@ -774,6 +1037,14 @@ impl Engine {
                         }
                     } else {
                         for desc in rename.descendants {
+                            if self.names.is_tombstoned(desc.doc_id) {
+                                continue;
+                            }
+                            if !acl_allows(acl, &desc.path, desc.is_dir) {
+                                summary.deleted +=
+                                    self.remove_indexed_path(new_record.source_id, &desc.path);
+                                continue;
+                            }
                             if desc.is_dir || desc.is_reparse {
                                 continue;
                             }
@@ -785,7 +1056,36 @@ impl Engine {
                         }
                     }
                 }
-                ChangeEvent::SecurityChanged { .. } => {}
+                ChangeEvent::SecurityChanged { path } => {
+                    let target_norm = path
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                    for idx in 0..self.roots.len() {
+                        let sid = SourceId(idx as u16);
+                        let candidates: Vec<(DocId, PathBuf)> = self
+                            .names
+                            .source_doc_ids(sid)
+                            .into_iter()
+                            .filter(|(_, p)| {
+                                let p_norm = p
+                                    .to_string_lossy()
+                                    .trim_end_matches(['\\', '/'])
+                                    .to_ascii_lowercase();
+                                p_norm == target_norm
+                                    || p_norm.strip_prefix(&target_norm).is_some_and(|rest| {
+                                        rest.starts_with('\\') || rest.starts_with('/')
+                                    })
+                            })
+                            .collect();
+                        for (doc_id, cand_path) in candidates {
+                            let is_dir = self.names.meta(doc_id).is_some_and(|m| m.is_dir);
+                            if !acl_allows(acl, &cand_path, is_dir) {
+                                summary.deleted += self.remove_indexed_path(sid, &cand_path);
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(summary)

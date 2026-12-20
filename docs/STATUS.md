@@ -34,6 +34,17 @@
 - **`scripts/install.ps1`**: Strict PS 5.1+/7+ installer & updater with SHA-256 enforcement, single-UAC-prompt elevated stop→`msiexec`→start with `try`/`finally` restart, and same-volume portable extraction without wiping pre-existing user data.
 - **`.github/workflows/probes.yml`**: `permissions: contents: read`, builds Linux + Windows probes and bundles exact `C:\lode-probes\` layout + NUL-safe `SHA256SUMS.txt` into `lode-probes` artifact zip.
 
+### M6 — Privileged NTFS Reader Service & Engine Adapter
+- **`crates/lode-ipc/src/ntfs.rs`**: Framed wire protocol (`MSG_NTFS_REQUEST=10`, `MSG_NTFS_RESPONSE=11`, `\\.\pipe\lode-ntfs-v1`, `MAX_NTFS_REQUEST_BYTES=16 KiB`, `MAX_NTFS_BATCH_RECORDS=16_384`, decimal-string `u128_serde` FRNs).
+- **`crates/lode-ntfs-svc/`**:
+  - Pure-Rust (0 `unsafe`): `mft.rs` (boot sector, 512-byte USA stride fixup for 4Kn compatibility, MFT record parser preserving hard links & ignoring DOS-only aliases, `continue` past non-`FILE` slots, `read_ntfs_image_file` rejecting symlinks/devices, `build_synthetic_ntfs_image`), `usn.rs` (`USN_RECORD_V2`/`V3` decoder, `UsnTracker` with FRN 0 rejected as root), `acl.rs` (`SubtreeAclFilter<A>` fail-closed top-down cache + boundary-safe invalidation), `server.rs` (`serve_connection`, `SERVER_BATCH_SIZE=4_096`, `SERVER_BATCH_MAX_BYTES=4 MiB`, `MAX_NTFS_REQUEST_BYTES` enforcement, rename-boundary ACL invalidation & `RescanRequired` on restricted-to-visible dir moves).
+  - Windows-only `win_service.rs`: SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` persistent pipe handle preventing squatting gaps, overlapped `ConnectNamedPipe`/`ReadFile`/`WriteFile` with manual-reset stop event + `CancelIoEx` for interruptible SCM stop, `ImpersonationGuard` + abort-on-failed-`RevertToSelf`, `Arc<OwnedHandle>` in `WinTokenAclChecker`, 8-byte aligned `Vec<u64>` `PRIVILEGE_SET` buffer, `WinNtfsBackend` caching `DirFrnMap` across `snapshot`/`changes_since` (returns `RescanRequired` after service restart). Confirmed zero file-content reads (`can_read_file` always returns `Ok(false)`).
+- **`crates/lode-engine/`**: `src/ntfs.rs` (`StreamNtfsSource`, `connect_ntfs_pipe`, `VolumeIndexSummary`, `CatchUpOutcome`, `is_service_unavailable_error`), `Engine::{index_volume, catch_up_volume, index_volume_or_fallback, apply_changes_with_acl}` with `volume_key` root normalization, `SourceId` rewrite on catch-up, and case-insensitive descendant re-check on `SecurityChanged`.
+- **Integration & fuzz**: `crates/lode-engine/tests/m6_ntfs_integration.rs` (6 tests incl. disposable regular-file NTFS image, hard links, Unicode, >260-char path, reparse junction, incremental USN, journal wrap rescan, two-account ACL + revocation, fallback, fuzz-smoke, and M6 review regressions); added `fuzz_mft.rs`, `fuzz_usn.rs`, and extended `fuzz_ipc.rs`.
+- **Verification (M6 after independent security review fixes)**: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` **207 passed, 0 failed**, `cargo check --target x86_64-pc-windows-msvc --workspace` clean, `cargo clippy --target x86_64-pc-windows-msvc -p lode-ntfs-svc -p lode-engine -- -D warnings` clean.
+- **Untested on real Windows**: Live SCM service install/stop, named-pipe SDDL/impersonation, `AccessCheck` on real ACLs, and `FSCTL_*_USN_*` IOCTLs on a real NTFS volume.
+- **Deferred from M6 review**: `GetNamedSecurityInfoW` follows directory reparse points (prefer `CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT` + `GetSecurityInfo` during live Windows validation); streaming pass-through of `WinNtfsBackend::snapshot` files and `Engine::index_volume` records to further reduce peak RAM on multi-million-file volumes; `SecurityChanged` + `Delete` directory-level `is_dir` wire metadata.
+
 ### Verification (M5 after read-only safety review fixes)
 - Root `lode` workspace untouched: `cargo test --workspace` **175 passed, 0 failed**.
 - `probes/Cargo.toml`: `fmt --check` clean, `clippy --all-targets -- -D warnings` clean, `cargo test` **13 passed, 0 failed** (`win-mft-probe` 6, `win-transport-bench` 4, `wsl-fanotify-probe` 3), `x86_64-pc-windows-msvc` check & clippy `-D warnings` clean for `win-transport-bench` & `win-mft-probe`.
@@ -66,7 +77,6 @@
 ---
 
 ## Next
-- **M6**: NTFS service (`lode-ntfs-svc` + pure-Rust MFT/USN decoders tested on synthetic byte fixtures & disposable regular-file NTFS image on Linux; Windows service/pipe/ACL cross-checked and CI-verified).
 - **M7**: Native Linux WSL2 helper (`lode-wsl-helper`) + Windows bridge.
 - **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 

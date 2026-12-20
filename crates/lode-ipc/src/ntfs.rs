@@ -10,6 +10,7 @@ pub const MSG_NTFS_REQUEST: u16 = 10;
 pub const MSG_NTFS_RESPONSE: u16 = 11;
 pub const NTFS_PIPE_NAME: &str = r"\\.\pipe\lode-ntfs-v1";
 pub const MAX_NTFS_BATCH_RECORDS: usize = 16_384;
+pub const MAX_NTFS_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Validates that a volume selector is a single ASCII drive letter (`A`–`Z`/`a`–`z`).
 pub fn validate_volume_letter(volume: &str) -> Result<char> {
@@ -53,9 +54,9 @@ impl NtfsRequest {
         self.validate()?;
         let out = serde_json::to_vec(self)
             .map_err(|e| LodeError::Other(format!("serialize NTFS request: {e}")))?;
-        if out.len() > MAX_FRAME_BYTES {
+        if out.len() > MAX_NTFS_REQUEST_BYTES {
             return Err(LodeError::Other(format!(
-                "NTFS request payload {} bytes exceeds maximum {MAX_FRAME_BYTES}",
+                "NTFS request payload {} bytes exceeds maximum {MAX_NTFS_REQUEST_BYTES}",
                 out.len()
             )));
         }
@@ -63,9 +64,9 @@ impl NtfsRequest {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        if payload.len() > MAX_FRAME_BYTES {
+        if payload.len() > MAX_NTFS_REQUEST_BYTES {
             return Err(LodeError::Other(format!(
-                "NTFS request payload {} bytes exceeds maximum {MAX_FRAME_BYTES}",
+                "NTFS request payload {} bytes exceeds maximum {MAX_NTFS_REQUEST_BYTES}",
                 payload.len()
             )));
         }

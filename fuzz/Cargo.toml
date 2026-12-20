@@ -16,6 +16,7 @@ lode-core = { path = "../crates/lode-core" }
 lode-extractors = { path = "../crates/lode-extractors" }
 lode-ipc = { path = "../crates/lode-ipc" }
 lode-name-index = { path = "../crates/lode-name-index" }
+lode-ntfs-svc = { path = "../crates/lode-ntfs-svc" }
 lode-query = { path = "../crates/lode-query" }
 tempfile = "3"
 
@@ -62,4 +63,14 @@ doc = false
 [[bin]]
 name = "fuzz_pptx"
 path = "fuzz_targets/fuzz_pptx.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mft"
+path = "fuzz_targets/fuzz_mft.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_usn"
+path = "fuzz_targets/fuzz_usn.rs"
 doc = false
