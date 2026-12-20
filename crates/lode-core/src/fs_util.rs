@@ -12,12 +12,34 @@ use crate::error::{LodeError, Result};
 /// for now; explicit per-user DACL hardening under `%LOCALAPPDATA%` lands with
 /// the `windows` crate in M6.
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(path, perms)?;
+        use std::os::unix::fs::DirBuilderExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(LodeError::Other(format!(
+                    "refusing symlink directory: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(LodeError::Other(format!(
+                    "expected directory, found file: {}",
+                    path.display()
+                )));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            return Ok(());
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
     }
     Ok(())
 }
