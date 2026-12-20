@@ -411,6 +411,8 @@ Legacy binary `.doc`, `.xls`, `.ppt` and OCR are explicitly out of scope for v1 
 
 **Selection rule (M0)**: Pick the toolkit + process model that comfortably hits **hotkey-to-usable < 100 ms p95**, **cold start < 1 s p95**, and lowest idle private working set without sacrificing maintainability for Settings/Diagnostics/Preview panes.
 
+**M9 Decision (2026-12-20)**: Implemented `crates/lode-tray` using **native Win32 (`windows-sys`) in a single tray process** (`SW_HIDE`/`SW_SHOW` hidden window + background `EngineWorker` thread with zero-polling `PostMessageW` wake). The user chose to proceed directly to M9 before running the M5 GUI shootout on physical Windows, so real-Windows hotkey latency, cold-start time, idle private RAM, DPI/IME/accessibility behavior, and tray lifecycle remain **open risks to measure on real Windows** before claiming headline targets.
+
 ---
 
 ## 12. Performance Targets, Benchmarks, Testing & Packaging

@@ -14,6 +14,7 @@ members = [
     "crates/lode-cli",
     "crates/lode-wsl-helper",
     "crates/lode-bench",
+    "crates/lode-tray",
 ]
 
 [workspace.package]
