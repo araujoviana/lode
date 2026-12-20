@@ -1,10 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
-use lode_core::{MatchLocation, ParserLimits, ParserSandbox, SkipReason};
-use lode_engine::{Engine, EngineConfig, SearchOptions, SubprocessParserSandbox};
+use lode_core::{MatchLocation, ParserLimits, SkipReason};
+use lode_engine::{Engine, EngineConfig, SearchOptions};
 use lode_extractors::{
     DocumentExtractor, DocxExtractor, PdfExtractor, PptxExtractor, XlsxExtractor,
 };
@@ -198,6 +197,11 @@ fn write_fake_worker(dir: &Path, name: &str, script: &str) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn subprocess_sandbox_enforces_timeout_and_crash_isolation() {
+    use std::time::{Duration, Instant};
+
+    use lode_core::ParserSandbox;
+    use lode_engine::SubprocessParserSandbox;
+
     let tmp = tempfile::tempdir().unwrap();
 
     let slow_worker = write_fake_worker(tmp.path(), "slow-worker", "#!/bin/sh\nexec sleep 5\n");

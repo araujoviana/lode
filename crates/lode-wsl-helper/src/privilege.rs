@@ -163,7 +163,7 @@ pub fn drop_privileges(uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
