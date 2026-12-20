@@ -247,3 +247,48 @@ pub struct ExtractedDocument {
     pub text: String,
     pub spans: Vec<ExtractedSpan>,
 }
+
+/// File size filter predicate (`size:` query filter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SizeFilter {
+    Eq(u64),
+    Gt(u64),
+    Ge(u64),
+    Lt(u64),
+    Le(u64),
+    Range(u64, u64),
+}
+
+impl SizeFilter {
+    #[inline]
+    pub fn matches(self, size: u64) -> bool {
+        match self {
+            Self::Eq(v) => size == v,
+            Self::Gt(v) => size > v,
+            Self::Ge(v) => size >= v,
+            Self::Lt(v) => size < v,
+            Self::Le(v) => size <= v,
+            Self::Range(lo, hi) => size >= lo && size <= hi,
+        }
+    }
+}
+
+/// File modification time filter predicate (`date:` / `modified:` query filter),
+/// expressed in signed Unix epoch milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateFilter {
+    After(i64),
+    Before(i64),
+    Range(i64, i64),
+}
+
+impl DateFilter {
+    #[inline]
+    pub fn matches(self, mtime_ms: i64) -> bool {
+        match self {
+            Self::After(ts) => mtime_ms >= ts,
+            Self::Before(ts) => mtime_ms <= ts,
+            Self::Range(lo, hi) => mtime_ms >= lo && mtime_ms <= hi,
+        }
+    }
+}

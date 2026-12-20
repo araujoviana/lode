@@ -1,0 +1,14 @@
+[package]
+name = "lode-extractors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Extensible document and multi-encoding text extractors for Lode"
+
+[dependencies]
+encoding_rs = { workspace = true }
+lode-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

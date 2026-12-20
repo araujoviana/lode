@@ -11,6 +11,7 @@ lode-core = { workspace = true }
 lode-query = { workspace = true }
 lode-name-index = { workspace = true }
 lode-content-index = { workspace = true }
+lode-extractors = { workspace = true }
 lode-fallback = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

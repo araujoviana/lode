@@ -17,9 +17,9 @@ pub use traits::{
 };
 pub use trigram::{TrigramPlan, fold_ascii_lower, pack_trigram, pack_trigram_lower};
 pub use types::{
-    CatchUpResult, ChangeEvent, Checkpoint, ContentHit, ContentMatch, DocId, ExtractedDocument,
-    ExtractedSpan, FileMeta, MatchLocation, NameHit, ParserLimits, PowerStatus, SearchResponse,
-    SkipReason, SkippedEntry, SourceId, SourceKind, VolumeRecord,
+    CatchUpResult, ChangeEvent, Checkpoint, ContentHit, ContentMatch, DateFilter, DocId,
+    ExtractedDocument, ExtractedSpan, FileMeta, MatchLocation, NameHit, ParserLimits, PowerStatus,
+    SearchResponse, SizeFilter, SkipReason, SkippedEntry, SourceId, SourceKind, VolumeRecord,
 };
 
 #[cfg(test)]
@@ -176,5 +176,23 @@ mod tests {
         let priv_dir = dir.path().join("private");
         ensure_private_dir(&priv_dir).unwrap();
         assert!(priv_dir.is_dir());
+    }
+
+    #[test]
+    fn size_and_date_filter_predicates() {
+        assert!(SizeFilter::Eq(10).matches(10));
+        assert!(!SizeFilter::Eq(10).matches(11));
+        assert!(SizeFilter::Gt(10).matches(11));
+        assert!(SizeFilter::Ge(10).matches(10));
+        assert!(SizeFilter::Lt(10).matches(9));
+        assert!(SizeFilter::Le(10).matches(10));
+        assert!(SizeFilter::Range(5, 10).matches(7));
+        assert!(!SizeFilter::Range(5, 10).matches(11));
+
+        assert!(DateFilter::After(100).matches(100));
+        assert!(!DateFilter::After(100).matches(99));
+        assert!(DateFilter::Before(100).matches(100));
+        assert!(DateFilter::Range(50, 100).matches(75));
+        assert!(!DateFilter::Range(50, 100).matches(101));
     }
 }

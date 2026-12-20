@@ -10,3 +10,7 @@ description = "Plain-text-first query parser and regex HIR-to-trigram planner fo
 lode-core = { workspace = true }
 regex-syntax = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+regex = { workspace = true }

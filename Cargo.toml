@@ -5,6 +5,7 @@ members = [
     "crates/lode-query",
     "crates/lode-name-index",
     "crates/lode-content-index",
+    "crates/lode-extractors",
     "crates/lode-fallback",
     "crates/lode-engine",
     "crates/lode-cli",
@@ -21,6 +22,7 @@ lode-core = { path = "crates/lode-core" }
 lode-query = { path = "crates/lode-query" }
 lode-name-index = { path = "crates/lode-name-index" }
 lode-content-index = { path = "crates/lode-content-index" }
+lode-extractors = { path = "crates/lode-extractors" }
 lode-fallback = { path = "crates/lode-fallback" }
 lode-engine = { path = "crates/lode-engine" }
 
@@ -38,3 +40,5 @@ memmap2 = "0.9"
 notify = "9"
 roaring = "0.12"
 globset = "0.4"
+encoding_rs = "0.8"
+proptest = "1"

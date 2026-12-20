@@ -64,5 +64,10 @@ where
     write_fn(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| LodeError::Io(e.error))?;
+    // Best-effort parent-directory fsync so the atomic rename survives power loss on Unix.
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
