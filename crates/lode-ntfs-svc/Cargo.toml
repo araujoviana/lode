@@ -1,0 +1,28 @@
+[package]
+name = "lode-ntfs-svc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal privileged Windows service for NTFS MFT/USN enumeration and ACL-filtered streaming"
+
+[lib]
+name = "lode_ntfs_svc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lode-ntfs-svc"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+lode-core = { workspace = true }
+lode-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

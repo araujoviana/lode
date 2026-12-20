@@ -1,3 +1,5 @@
+pub mod ntfs;
+
 use std::io::{ErrorKind, Read, Write};
 
 use lode_core::{ExtractedDocument, LodeError, ParserLimits, Result, SkipReason};

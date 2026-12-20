@@ -9,6 +9,7 @@ members = [
     "crates/lode-fallback",
     "crates/lode-ipc",
     "crates/lode-parser-worker",
+    "crates/lode-ntfs-svc",
     "crates/lode-engine",
     "crates/lode-cli",
 ]
@@ -27,6 +28,7 @@ lode-content-index = { path = "crates/lode-content-index" }
 lode-extractors = { path = "crates/lode-extractors" }
 lode-fallback = { path = "crates/lode-fallback" }
 lode-ipc = { path = "crates/lode-ipc" }
+lode-ntfs-svc = { path = "crates/lode-ntfs-svc" }
 lode-engine = { path = "crates/lode-engine" }
 
 serde = { version = "1", features = ["derive"] }
@@ -49,4 +51,15 @@ lopdf = { version = "0.48", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 quick-xml = "0.42"
 lz4_flex = "0.14"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
