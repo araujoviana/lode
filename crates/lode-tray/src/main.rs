@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod win32;
+mod gpui_app;
+#[cfg(windows)]
+mod win_shell;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -131,7 +133,7 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn run_platform(launch: LaunchConfig) -> ExitCode {
-    match win32::run(launch) {
+    match gpui_app::run(launch) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("lode-tray error: {err}");

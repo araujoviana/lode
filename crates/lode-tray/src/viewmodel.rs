@@ -677,8 +677,11 @@ impl TrayViewModel {
             KeyAction::ToggleTheme => self.toggle_theme(),
             KeyAction::ToggleDiagnostics => {
                 self.diagnostics_open = !self.diagnostics_open;
-                if !self.diagnostics_open && self.active_pane == ActivePane::Diagnostics {
-                    self.active_pane = ActivePane::SearchBox;
+                if !self.diagnostics_open {
+                    self.pending_delete_confirm = false;
+                    if self.active_pane == ActivePane::Diagnostics {
+                        self.active_pane = ActivePane::SearchBox;
+                    }
                 }
                 Vec::new()
             }

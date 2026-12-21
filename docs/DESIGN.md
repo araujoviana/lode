@@ -411,7 +411,7 @@ Legacy binary `.doc`, `.xls`, `.ppt` and OCR are explicitly out of scope for v1 
 
 **Selection rule (M0)**: Pick the toolkit + process model that comfortably hits **hotkey-to-usable < 100 ms p95**, **cold start < 1 s p95**, and lowest idle private working set without sacrificing maintainability for Settings/Diagnostics/Preview panes.
 
-**M9 Decision (2026-12-20)**: Implemented `crates/lode-tray` using **native Win32 (`windows-sys`) in a single tray process** (`SW_HIDE`/`SW_SHOW` hidden window + background `EngineWorker` thread with zero-polling `PostMessageW` wake). The user chose to proceed directly to M9 before running the M5 GUI shootout on physical Windows, so real-Windows hotkey latency, cold-start time, idle private RAM, DPI/IME/accessibility behavior, and tray lifecycle remain **open risks to measure on real Windows** before claiming headline targets.
+**M9 Decision (2026-12-20, updated to GPUI 0.3)**: After building the initial classic Win32 widget UI, the user requested a modern GPU-accelerated interface instead of classic Win32 controls and chose **GPUI (`gpui 0.3` + `gpui_platform_windows 0.3`, DirectX 11 + DirectWrite + Windows 11 Mica backdrop)** in a single tray process, paired with a lean Win32 message-only host thread (`win_shell.rs`) for the system tray icon, global hotkey, single-instance mutex, HKCU Run autostart, and Explorer/Shell launch. `gpui`'s `windows-manifest` feature is intentionally disabled so Linux CI can cross-check `x86_64-pc-windows-msvc` without `embed-resource`. Real-Windows hotkey latency, cold-start time, idle private RAM, Mica rendering, DPI/IME/accessibility behavior, and tray lifecycle remain **open risks to measure on real Windows** before claiming headline targets.
 
 ---
 
