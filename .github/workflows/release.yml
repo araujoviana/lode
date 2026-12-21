@@ -43,12 +43,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install WiX v5 CLI
+      - name: Install WiX v5 CLI and extensions
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.*
+          dotnet tool install --global wix --version 5.0.2
           $toolsPath = Join-Path $env:USERPROFILE '.dotnet\tools'
           Add-Content -Path $env:GITHUB_PATH -Value $toolsPath
+          $env:PATH = "$toolsPath;$env:PATH"
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
       - name: Download wsl-helper-linux-x86_64
         uses: actions/download-artifact@v4
         with:
@@ -98,8 +101,11 @@ jobs:
           $msiPath = "dist/release/$msiName"
           wix build packaging/wix/Package.wxs `
             -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -ext WixToolset.Util.wixext `
             -d "Version=$msiVersion" `
             -d "BinDir=dist/msi-stage" `
+            -d "LicenseRtf=packaging/wix/LICENSE.rtf" `
             -o $msiPath
 
           if (-not (Test-Path -LiteralPath $msiPath)) {
