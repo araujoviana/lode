@@ -188,6 +188,7 @@ jobs:
           fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/release/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "Lode ${GITHUB_REF_NAME}" \
             --generate-notes \
             "${EXTRA_ARGS[@]}"
