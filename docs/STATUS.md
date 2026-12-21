@@ -138,9 +138,14 @@
 ---
 
 ## Next
-- **M11 (non-GUI prep)**: `packaging/wix/Package.wxs`, `.github/workflows/release.yml`, `README.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`.
-- **M9 (gated)**: Windows GUI & tray UX remains gated on real-Windows M5 shootout results (`win32-d2d` vs `egui` vs `iced` and process model).
-- **Parallel user action**: Push repo to GitHub to run `ci.yml` + `probes.yml` + `bench.yml`, download `lode-probes`, and execute [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
+- **M11 — Packaging & Open-Source Release (built, pending real-Windows install/uninstall test)**:
+  - `packaging/wix/Package.wxs` (WiX v5 MSI installing `lode-tray.exe`, `lode-ntfs-svc.exe` as `LodeNtfsSvc`, `lode-parser-worker.exe`, `lode.exe`, `wsl/lode-wsl-helper`, `uninstall.ps1`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, Start Menu shortcut).
+  - `scripts/install.ps1` aligned to `araujoviana/lode`, `LodeNtfsSvc`, `%LOCALAPPDATA%\Lode`, dotfile-safe Portable copy (`.lode-portable`), and `lode-tray` stop before MSI upgrade.
+  - `scripts/uninstall.ps1` (stops `lode-tray`, removes `HKCU\...\Run\Lode`, cleans `lode-wsl-helper` from running WSL2 distros by default, uninstalls MSI/`LodeNtfsSvc`, deletes `%LOCALAPPDATA%\Lode` unless `-KeepData`).
+  - `.github/workflows/release.yml` (builds `lode-wsl-helper`, WiX v5 MSI, Portable ZIP with `.lode-portable`, `SHA256SUMS.txt`; publishes GitHub Release only on `v*` tags).
+  - Docs: `README.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`.
+- **Untested on real Windows**: Full install → index → search (name + PDF + Office + WSL + portable) → upgrade via `install.ps1` → uninstall via `uninstall.ps1` cycle, interactive GPUI rendering/Mica/latency/RAM, screenshots/GIF, and headline physical-PC benchmarks.
+- **Parallel user action**: Download the `Release` workflow dry-run artifact (or cut a `v0.1.0-alpha.1` tag) and run [WINDOWS_TESTING.md](WINDOWS_TESTING.md) on the real Windows PC to resolve R1–R3.
 
 ## Open Risks (Unresolved Until Real Windows Testing)
 - **R1**: Real WSL2 ext4 `fanotify` + `open_by_handle_at` + loopback TCP vs `AF_VSOCK` ([WINDOWS_TESTING.md](WINDOWS_TESTING.md) Prototype 1).

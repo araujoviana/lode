@@ -4,14 +4,14 @@
 
 .DESCRIPTION
     Supports full MSI installs/upgrades (single UAC prompt when needed, stops
-    and restarts lode-ntfs-svc, preserves user indexes under
-    $env:LOCALAPPDATA\lode) and zero-admin portable ZIP installs.
+    and restarts LodeNtfsSvc, preserves user indexes under
+    $env:LOCALAPPDATA\Lode) and zero-admin portable ZIP installs.
     Verifies SHA-256 checksums against SHA256SUMS.txt and aborts on mismatch.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$Repo = '',
+    [string]$Repo = 'araujoviana/lode',
 
     [Parameter(Mandatory = $false)]
     [switch]$PreRelease,
@@ -187,7 +187,10 @@ function Install-PortableZip {
         }
 
         # Copy in place without recursively wiping pre-existing user data folders first.
-        Copy-Item -Path (Join-Path $sourceRoot '*') -Destination $DestinationDir -Recurse -Force
+        # Enumerate with -Force so dotfiles such as .lode-portable are always copied.
+        Get-ChildItem -LiteralPath $sourceRoot -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $DestinationDir -Recurse -Force
+        }
 
         Write-Host "Portable Lode extracted to '$DestinationDir' (no admin, no Registry/Service changes)."
     }
@@ -204,13 +207,14 @@ function Install-FullMsi {
         [string]$MsiPath
     )
 
-    $serviceName = 'lode-ntfs-svc'
-    $userIndexDir = Join-Path $env:LOCALAPPDATA 'lode'
+    $serviceName = 'LodeNtfsSvc'
+    $userIndexDir = Join-Path $env:LOCALAPPDATA 'Lode'
     if (Test-Path -LiteralPath $userIndexDir) {
         Write-Host "Preserving existing user data/indexes under '$userIndexDir'."
     }
 
     if (Test-IsAdministrator) {
+        Get-Process -Name 'lode-tray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         $wasRunning = $false
         $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
         if ($null -ne $svc -and $svc.Status -ne 'Stopped') {
@@ -242,6 +246,7 @@ function Install-FullMsi {
         $elevatedCmd = @"
 `$ErrorActionPreference = 'Stop'
 `$svcName = '$serviceName'
+Get-Process -Name 'lode-tray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 `$wasRunning = `$false
 `$svc = Get-Service -Name `$svcName -ErrorAction SilentlyContinue
 if (`$null -ne `$svc -and `$svc.Status -ne 'Stopped') {
