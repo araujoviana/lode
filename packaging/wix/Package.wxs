@@ -50,8 +50,7 @@
           DisplayName="Lode NTFS Indexer Service"
           Description="Minimal read-only NTFS MFT and USN journal reader for Lode"
           Start="auto"
-          ErrorControl="normal"
-          Account="NT AUTHORITY\LocalSystem" />
+          ErrorControl="normal" />
         <ServiceControl
           Id="ControlLodeNtfsSvc"
           Name="LodeNtfsSvc"

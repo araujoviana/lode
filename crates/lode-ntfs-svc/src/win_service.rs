@@ -768,76 +768,100 @@ fn create_secure_pipe() -> Result<OwnedHandle> {
     OwnedHandle::from_raw(handle)
 }
 
-/// Runs the named-pipe server loop in the foreground (elevated dev `--console` mode).
-pub fn run_console() -> Result<()> {
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    let stop_event = create_manual_event()?;
-    STOP_EVENT_HANDLE.store(stop_event.raw() as usize, Ordering::SeqCst);
-    let connect_event = create_manual_event()?;
-    let pipe = create_secure_pipe()?;
-    let backend = WinNtfsBackend::default();
+struct PipeServer {
+    stop_event: OwnedHandle,
+    connect_event: OwnedHandle,
+    pipe: OwnedHandle,
+}
 
-    while !STOP_REQUESTED.load(Ordering::SeqCst) {
-        // SAFETY: `connect_event` is a valid manual-reset event handle.
-        unsafe {
-            ResetEvent(connect_event.raw());
-        }
-        // SAFETY: `OVERLAPPED` is valid when zero-initialized with `hEvent` set.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = connect_event.raw();
-        // SAFETY: `pipe` and `ov` are valid for the overlapped `ConnectNamedPipe` call.
-        let connected = unsafe { ConnectNamedPipe(pipe.raw(), &mut ov) };
-        if connected == 0 {
-            // SAFETY: Calling `GetLastError` immediately after `ConnectNamedPipe`.
-            let err = unsafe { GetLastError() };
-            if err == ERROR_IO_PENDING {
-                let wait_handles = [stop_event.raw(), connect_event.raw()];
-                // SAFETY: Both handles in `wait_handles` are live for the duration of the wait.
-                let wait = unsafe {
-                    WaitForMultipleObjects(
-                        wait_handles.len() as u32,
-                        wait_handles.as_ptr(),
-                        0,
-                        INFINITE,
-                    )
-                };
-                if wait == WAIT_OBJECT_0 || STOP_REQUESTED.load(Ordering::SeqCst) {
-                    // SAFETY: Cancel the pending overlapped connect before dropping `ov`.
-                    unsafe {
-                        CancelIoEx(pipe.raw(), &ov);
-                    }
-                    let mut ignored: u32 = 0;
-                    // SAFETY: Wait for cancellation so `ov` is no longer referenced by the kernel.
-                    unsafe {
-                        GetOverlappedResult(pipe.raw(), &ov, &mut ignored, 1);
-                    }
-                    break;
-                }
-                if wait != WAIT_OBJECT_0 + 1 {
-                    continue;
-                }
-            } else if err != ERROR_PIPE_CONNECTED {
-                continue;
-            }
-        }
-
-        if let (Ok(guard), Ok(mut stream)) = (
-            ImpersonationGuard::impersonate_and_duplicate(pipe.raw()),
-            PipeStream::new(pipe.raw()),
-        ) {
-            let checker = WinTokenAclChecker::from_token(guard.token());
-            let mut acl = SubtreeAclFilter::new(checker);
-            let _ = serve_connection(&mut stream, &backend, &mut acl);
-        }
-
-        // Keep the first pipe handle open across clients to prevent pipe-squatting gaps.
-        // SAFETY: `pipe` is a valid server-side named-pipe handle.
-        unsafe {
-            DisconnectNamedPipe(pipe.raw());
-        }
+impl PipeServer {
+    fn init() -> Result<Self> {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        let stop_event = create_manual_event()?;
+        let connect_event = create_manual_event()?;
+        let pipe = create_secure_pipe()?;
+        STOP_EVENT_HANDLE.store(stop_event.raw() as usize, Ordering::SeqCst);
+        Ok(Self {
+            stop_event,
+            connect_event,
+            pipe,
+        })
     }
 
-    STOP_EVENT_HANDLE.store(0, Ordering::SeqCst);
+    fn serve_loop(self) {
+        let backend = WinNtfsBackend::default();
+
+        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            // SAFETY: `self.connect_event` is a valid manual-reset event handle.
+            unsafe {
+                ResetEvent(self.connect_event.raw());
+            }
+            // SAFETY: `OVERLAPPED` is valid when zero-initialized with `hEvent` set.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.connect_event.raw();
+            // SAFETY: `self.pipe` and `ov` are valid for the overlapped `ConnectNamedPipe` call.
+            let connected = unsafe { ConnectNamedPipe(self.pipe.raw(), &mut ov) };
+            if connected == 0 {
+                // SAFETY: Calling `GetLastError` immediately after `ConnectNamedPipe`.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    let wait_handles = [self.stop_event.raw(), self.connect_event.raw()];
+                    // SAFETY: Both handles in `wait_handles` are live for the duration of the wait.
+                    let wait = unsafe {
+                        WaitForMultipleObjects(
+                            wait_handles.len() as u32,
+                            wait_handles.as_ptr(),
+                            0,
+                            INFINITE,
+                        )
+                    };
+                    if wait == WAIT_OBJECT_0 || STOP_REQUESTED.load(Ordering::SeqCst) {
+                        // SAFETY: Cancel the pending overlapped connect before dropping `ov`.
+                        unsafe {
+                            CancelIoEx(self.pipe.raw(), &ov);
+                        }
+                        let mut ignored: u32 = 0;
+                        // SAFETY: Wait for cancellation so `ov` is no longer referenced by the kernel.
+                        unsafe {
+                            GetOverlappedResult(self.pipe.raw(), &ov, &mut ignored, 1);
+                        }
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        continue;
+                    }
+                } else if err != ERROR_PIPE_CONNECTED {
+                    continue;
+                }
+            }
+
+            if let (Ok(guard), Ok(mut stream)) = (
+                ImpersonationGuard::impersonate_and_duplicate(self.pipe.raw()),
+                PipeStream::new(self.pipe.raw()),
+            ) {
+                let checker = WinTokenAclChecker::from_token(guard.token());
+                let mut acl = SubtreeAclFilter::new(checker);
+                let _ = serve_connection(&mut stream, &backend, &mut acl);
+            }
+
+            // Keep the first pipe handle open across clients to prevent pipe-squatting gaps.
+            // SAFETY: `self.pipe` is a valid server-side named-pipe handle.
+            unsafe {
+                DisconnectNamedPipe(self.pipe.raw());
+            }
+        }
+    }
+}
+
+impl Drop for PipeServer {
+    fn drop(&mut self) {
+        STOP_EVENT_HANDLE.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Runs the named-pipe server loop in the foreground (elevated dev `--console` mode).
+pub fn run_console() -> Result<()> {
+    PipeServer::init()?.serve_loop();
     Ok(())
 }
 
@@ -874,12 +898,12 @@ unsafe extern "system" fn service_ctrl_handler(
             let ev = STOP_EVENT_HANDLE.load(Ordering::SeqCst);
             if ev != 0 {
                 // SAFETY: `STOP_EVENT_HANDLE` holds a live manual-reset event while
-                // `run_console` is active.
+                // `PipeServer` is alive.
                 unsafe {
                     SetEvent(ev as HANDLE);
                 }
             }
-            set_service_status(SERVICE_STOP_PENDING, 0);
+            set_service_status(SERVICE_STOP_PENDING, 0, 0);
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
@@ -898,18 +922,33 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     *SERVICE_STATUS_HANDLE_CELL.lock().unwrap() = status_handle as usize;
 
-    set_service_status(SERVICE_START_PENDING, 0);
-    set_service_status(
-        SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
-    );
+    set_service_status(SERVICE_START_PENDING, 0, 0);
 
-    let _ = run_console();
-
-    set_service_status(SERVICE_STOPPED, 0);
+    match PipeServer::init() {
+        Ok(server) => {
+            set_service_status(
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                0,
+            );
+            server.serve_loop();
+            set_service_status(SERVICE_STOPPED, 0, 0);
+        }
+        Err(err) => {
+            let win32_exit_code = match err {
+                LodeError::Io(io_err) => io_err
+                    .raw_os_error()
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|&c| c != 0)
+                    .unwrap_or(1),
+                _ => 1,
+            };
+            set_service_status(SERVICE_STOPPED, 0, win32_exit_code);
+        }
+    }
 }
 
-fn set_service_status(current_state: u32, controls_accepted: u32) {
+fn set_service_status(current_state: u32, controls_accepted: u32, win32_exit_code: u32) {
     let raw_handle = *SERVICE_STATUS_HANDLE_CELL.lock().unwrap();
     if raw_handle == 0 {
         return;
@@ -919,7 +958,7 @@ fn set_service_status(current_state: u32, controls_accepted: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: current_state,
         dwControlsAccepted: controls_accepted,
-        dwWin32ExitCode: 0,
+        dwWin32ExitCode: win32_exit_code,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
         dwWaitHint: 0,

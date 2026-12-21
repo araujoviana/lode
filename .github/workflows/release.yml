@@ -107,6 +107,53 @@ jobs:
           }
           Remove-Item -Path 'dist/release/*.wixpdb' -ErrorAction SilentlyContinue
 
+          # Smoke-test MSI install, LodeNtfsSvc startup, layout, and clean uninstall on windows-latest.
+          $msiFullPath = (Resolve-Path -LiteralPath $msiPath).Path
+          $installLog = Join-Path (Resolve-Path 'dist').Path 'msi-install.log'
+          $uninstallLog = Join-Path (Resolve-Path 'dist').Path 'msi-uninstall.log'
+
+          Write-Host "Smoke-testing MSI install: $msiFullPath"
+          $installProc = Start-Process -FilePath 'msiexec.exe' `
+            -ArgumentList @('/i', "`"$msiFullPath`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
+            -Wait -PassThru -NoNewWindow
+          if ($installProc.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $installLog) {
+              Get-Content -LiteralPath $installLog | Select-String -Pattern 'Return value 3|Error \d+:|Service .* failed' | Select-Object -Last 40 | ForEach-Object { Write-Host $_.Line }
+            }
+            throw "MSI install smoke test failed with exit code $($installProc.ExitCode)."
+          }
+
+          $svc = Get-Service -Name 'LodeNtfsSvc' -ErrorAction Stop
+          if ($svc.Status -ne 'Running') {
+            throw "Expected LodeNtfsSvc to be Running after MSI install, got $($svc.Status)."
+          }
+          $installDir = Join-Path $env:ProgramFiles 'Lode'
+          foreach ($rel in @('lode-tray.exe', 'lode-ntfs-svc.exe', 'lode-parser-worker.exe', 'lode.exe', 'wsl\lode-wsl-helper', 'uninstall.ps1')) {
+            $expectedFile = Join-Path $installDir $rel
+            if (-not (Test-Path -LiteralPath $expectedFile)) {
+              throw "Expected installed file missing: $expectedFile"
+            }
+          }
+          Write-Host "MSI install smoke test passed: LodeNtfsSvc is Running and all files are present."
+
+          Write-Host "Smoke-testing MSI uninstall: $msiFullPath"
+          $uninstallProc = Start-Process -FilePath 'msiexec.exe' `
+            -ArgumentList @('/x', "`"$msiFullPath`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"") `
+            -Wait -PassThru -NoNewWindow
+          if ($uninstallProc.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $uninstallLog) {
+              Get-Content -LiteralPath $uninstallLog | Select-String -Pattern 'Return value 3|Error \d+:|Service .* failed' | Select-Object -Last 40 | ForEach-Object { Write-Host $_.Line }
+            }
+            throw "MSI uninstall smoke test failed with exit code $($uninstallProc.ExitCode)."
+          }
+          if ($null -ne (Get-Service -Name 'LodeNtfsSvc' -ErrorAction SilentlyContinue)) {
+            throw "LodeNtfsSvc still exists after MSI uninstall."
+          }
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Install directory '$installDir' still exists after MSI uninstall."
+          }
+          Write-Host "MSI uninstall smoke test passed cleanly."
+
           # Stage Portable payload (includes .lode-portable marker file)
           Copy-Item target/release/lode-tray.exe dist/portable-stage/
           Copy-Item target/release/lode-parser-worker.exe dist/portable-stage/
