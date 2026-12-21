@@ -89,6 +89,9 @@ pub(crate) fn run(launch: LaunchConfig) -> Result<(), String> {
         });
     }
     let _ = worker.send(WorkerCommand::RefreshStatus);
+    if launch.caps.mode == OperatingMode::Full {
+        let _ = worker.send(WorkerCommand::AutoIndexNtfsVolumes);
+    }
 
     let (tray_cmd_tx, tray_cmd_rx) = async_channel::unbounded::<TrayShellCommand>();
     let is_portable = launch.caps.mode == OperatingMode::Portable;
@@ -130,6 +133,7 @@ pub(crate) fn run(launch: LaunchConfig) -> Result<(), String> {
     let limitations = launch.caps.limitations;
     let settings_store = launch.settings_store;
     let minimized = launch.minimized;
+    let has_add_roots = !launch.add_roots.is_empty();
 
     Application::with_platform(platform).run(move |cx: &mut App| {
         search_input::bind_keys(cx);
@@ -171,6 +175,12 @@ pub(crate) fn run(launch: LaunchConfig) -> Result<(), String> {
                     vm.diagnostics.limitations = limitations;
                     if let Some(warn) = hotkey_warning {
                         vm.status_banner = warn;
+                    } else if mode == OperatingMode::Portable
+                        && vm.settings.indexed_folders.is_empty()
+                        && !has_add_roots
+                    {
+                        vm.status_banner =
+                            "Portable mode — click + Folder to index a directory".to_string();
                     }
 
                     let search_input = cx.new(|cx| {
@@ -826,7 +836,56 @@ impl LodeAppView {
                         |this, window, cx| {
                             this.dispatch_key_action(KeyAction::ToggleTheme, window, cx);
                         },
-                    )),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_strong))
+                    .child(
+                        div()
+                            .id("btn-minimize")
+                            .w(px(28.0))
+                            .h(px(24.0))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(p.text_secondary)
+                            .hover(move |s| {
+                                s.bg(p.surface_hover)
+                                    .text_color(p.text_primary)
+                                    .cursor_pointer()
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|_this, _, window, _cx| {
+                                window.minimize_window();
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-close")
+                            .w(px(28.0))
+                            .h(px(24.0))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(p.text_secondary)
+                            .hover(move |s| {
+                                s.bg(p.danger).text_color(gpui::white()).cursor_pointer()
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _window, _cx| {
+                                if let Some(h) = this.window_hwnd {
+                                    hide_window_hwnd(h as _);
+                                }
+                            }))
+                            .child("×"),
+                    ),
             )
     }
 

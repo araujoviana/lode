@@ -1012,4 +1012,50 @@ mod tests {
             LodeError::Io(e) if e.kind() == ErrorKind::PermissionDenied
         ));
     }
+
+    #[test]
+    fn engine_index_volume_names_only_indexes_names_and_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample_file = dir.path().join("notes.txt");
+        std::fs::write(&sample_file, "needle inside file").unwrap();
+
+        let mut engine = Engine::new();
+        let cp = Checkpoint {
+            volume_id: "C".into(),
+            journal_id: 42,
+            cursor: 9001,
+        };
+        let mut src = MockVolumeSource {
+            snap_records: vec![VolumeRecord {
+                path: sample_file.clone(),
+                parent_path: Some(dir.path().to_path_buf()),
+                name: "notes.txt".into(),
+                size: 18,
+                mtime_ms: 1_760_000_000_000,
+                is_dir: false,
+                is_reparse: false,
+                source_id: SourceId(0),
+                source_kind: SourceKind::Ntfs,
+            }],
+            snap_cp: cp.clone(),
+            snap_err: None,
+            catch_up: CatchUpResult::RescanRequired {
+                reason: "unused".into(),
+            },
+            catch_up_events: Vec::new(),
+        };
+
+        let summary = engine
+            .index_volume_names_only(Path::new("C:\\"), &mut src, &AllowAllAclChecker)
+            .unwrap();
+        assert_eq!(summary.total_records, 1);
+        assert_eq!(summary.files_indexed_content, 0);
+        assert_eq!(summary.checkpoint, Some(cp));
+
+        let resp = engine
+            .search("notes.txt", SearchOptions::default())
+            .unwrap();
+        assert_eq!(resp.name_total, 1);
+        assert_eq!(engine.status(false).content_docs, 0);
+    }
 }

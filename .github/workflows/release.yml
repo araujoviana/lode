@@ -140,7 +140,24 @@ jobs:
               throw "Expected installed file missing: $expectedFile"
             }
           }
-          Write-Host "MSI install smoke test passed: LodeNtfsSvc is Running and all files are present."
+          $trayExe = Join-Path $installDir 'lode-tray.exe'
+          $trayProc = Start-Process -FilePath $trayExe -ArgumentList '--version' -Wait -PassThru
+          if ($trayProc.ExitCode -ne 0) {
+            throw "Installed lode-tray.exe --version exited with code $($trayProc.ExitCode)."
+          }
+          $cliExe = Join-Path $installDir 'lode.exe'
+          $cliProc = Start-Process -FilePath $cliExe -ArgumentList '--version' -Wait -PassThru
+          if ($cliProc.ExitCode -ne 0) {
+            throw "Installed lode.exe --version exited with code $($cliProc.ExitCode)."
+          }
+          $trayBytes = [System.IO.File]::ReadAllBytes($trayExe)
+          $trayText = [System.Text.Encoding]::UTF8.GetString($trayBytes)
+          foreach ($needle in @('Microsoft.Windows.Common-Controls', '6.0.0.0', 'PerMonitorV2', 'longPathAware')) {
+            if (-not $trayText.Contains($needle)) {
+              throw "Embedded manifest string '$needle' missing from $trayExe."
+            }
+          }
+          Write-Host "MSI install smoke test passed: LodeNtfsSvc is Running, lode-tray.exe loads cleanly, and manifest checks passed."
 
           Write-Host "Smoke-testing MSI uninstall: $msiFullPath"
           $uninstallProc = Start-Process -FilePath 'msiexec.exe' `

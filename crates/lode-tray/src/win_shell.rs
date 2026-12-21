@@ -37,12 +37,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, IDI_APPLICATION,
-    IsIconic, IsWindowVisible, LoadIconW, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSEXW,
+    IsIconic, IsWindowVisible, LoadIconW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_ENABLED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -290,6 +290,22 @@ pub(crate) fn build_autostart_command(exe_path: &Path) -> Result<String, String>
         );
     }
     Ok(format!("\"{raw}\" --minimized"))
+}
+
+/// Displays a native modal error dialog so `windows_subsystem = "windows"` startup
+/// errors are never silently dropped.
+pub fn show_error_dialog(title: &str, message: &str) {
+    let wide_title = to_wide(title);
+    let wide_msg = to_wide(message);
+    // SAFETY: Both strings are NUL-terminated UTF-16 buffers live for the duration of `MessageBoxW`.
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 /// Opens a validated absolute path with the default Windows shell verb.

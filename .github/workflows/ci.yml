@@ -42,6 +42,15 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Smoke-test lode-tray.exe PE loader and manifest
+        shell: pwsh
+        run: |
+          cargo build -p lode-tray
+          $proc = Start-Process -FilePath 'target\debug\lode-tray.exe' -ArgumentList '--version' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "lode-tray.exe --version exited with code $($proc.ExitCode)"
+          }
+          Write-Host "lode-tray.exe PE loader smoke test passed (exit 0)."
 
   audit:
     runs-on: ubuntu-latest

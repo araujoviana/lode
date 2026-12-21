@@ -837,6 +837,27 @@ impl Engine {
         source: &mut dyn VolumeSource,
         acl: &dyn AclChecker,
     ) -> Result<VolumeIndexSummary> {
+        self.index_volume_inner(volume_label, source, acl, true)
+    }
+
+    /// Indexes only file and folder names from a volume via `source` (skipping
+    /// whole-drive content extraction so name search becomes usable within seconds).
+    pub fn index_volume_names_only(
+        &mut self,
+        volume_label: &Path,
+        source: &mut dyn VolumeSource,
+        acl: &dyn AclChecker,
+    ) -> Result<VolumeIndexSummary> {
+        self.index_volume_inner(volume_label, source, acl, false)
+    }
+
+    fn index_volume_inner(
+        &mut self,
+        volume_label: &Path,
+        source: &mut dyn VolumeSource,
+        acl: &dyn AclChecker,
+        extract_content: bool,
+    ) -> Result<VolumeIndexSummary> {
         let t0 = Instant::now();
         let (source_id, is_reindex) = match self.find_volume_root(volume_label) {
             Some(id) => (id, true),
@@ -890,7 +911,7 @@ impl Engine {
         let mut content_docs = 0usize;
         let mut paused = false;
         for rec in &visible {
-            if rec.is_dir || rec.is_reparse {
+            if !extract_content || rec.is_dir || rec.is_reparse {
                 self.names.upsert_record(rec);
                 continue;
             }

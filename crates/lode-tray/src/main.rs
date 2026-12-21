@@ -120,10 +120,11 @@ fn build_launch_config(exe_dir: &Path, args: Args) -> Result<LaunchConfig, Strin
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let launch = match build_launch_config(&current_exe_dir(), args) {
+    let exe_dir = current_exe_dir();
+    let launch = match build_launch_config(&exe_dir, args) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("lode-tray startup error: {err}");
+            report_startup_error(fallback_error_log_dir(&exe_dir).as_deref(), &err);
             return ExitCode::FAILURE;
         }
     };
@@ -131,12 +132,41 @@ fn main() -> ExitCode {
     run_platform(launch)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fallback_error_log_dir(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir
+        .join(lode_engine::mode::PORTABLE_MARKER_FILE)
+        .exists()
+    {
+        Some(exe_dir.join(PORTABLE_DATA_SUBDIR))
+    } else {
+        default_user_index_dir().parent().map(PathBuf::from)
+    }
+}
+
+#[cfg(windows)]
+fn report_startup_error(log_dir: Option<&Path>, err: &str) {
+    if let Some(dir) = log_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let log_path = dir.join("lode-tray-error.log");
+        let _ = std::fs::write(&log_path, format!("{err}\n"));
+    }
+    eprintln!("lode-tray startup error: {err}");
+    win_shell::show_error_dialog("Lode Startup Error", err);
+}
+
+#[cfg(not(windows))]
+fn report_startup_error(_log_dir: Option<&Path>, err: &str) {
+    eprintln!("lode-tray startup error: {err}");
+}
+
 #[cfg(windows)]
 fn run_platform(launch: LaunchConfig) -> ExitCode {
+    let log_dir = launch.settings_store.path.parent().map(PathBuf::from);
     match gpui_app::run(launch) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("lode-tray error: {err}");
+            report_startup_error(log_dir.as_deref(), &err);
             ExitCode::FAILURE
         }
     }

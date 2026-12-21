@@ -46,6 +46,7 @@ pub enum WorkerCommand {
     },
     RescanNetworkFolders,
     RefreshStatus,
+    AutoIndexNtfsVolumes,
     SaveSettings {
         store: SettingsStore,
         settings: TraySettings,
@@ -603,6 +604,17 @@ fn worker_thread_main(
                     },
                 );
             }
+            WorkerCommand::AutoIndexNtfsVolumes => {
+                if let Some(ref mut eng) = engine {
+                    handle_auto_index_ntfs_volumes(
+                        eng,
+                        &active_config,
+                        &evt_tx,
+                        wake,
+                        &shutdown_requested,
+                    );
+                }
+            }
             WorkerCommand::SaveSettings { store, settings } => {
                 if let Err(e) = store.save(&settings) {
                     emit_event(&evt_tx, wake, WorkerEvent::SettingsSaveError(e.to_string()));
@@ -723,6 +735,128 @@ fn probe_wsl_distros(eng: &mut Engine, mode: OperatingMode) -> Vec<WslDistroStat
 #[cfg(not(windows))]
 fn probe_wsl_distros(_eng: &mut Engine, _mode: OperatingMode) -> Vec<WslDistroStatus> {
     Vec::new()
+}
+
+#[cfg(windows)]
+fn handle_auto_index_ntfs_volumes(
+    eng: &mut Engine,
+    active_config: &EngineConfig,
+    evt_tx: &mpsc::Sender<WorkerEvent>,
+    wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+    shutdown_requested: &Arc<AtomicBool>,
+) {
+    if active_config.mode != OperatingMode::Full {
+        return;
+    }
+    let Ok(volumes) =
+        connect_ntfs_pipe('C', lode_core::SourceId(0)).and_then(|mut s| s.list_volumes())
+    else {
+        // Service unavailable — Diagnostics already reports service status without error spam.
+        return;
+    };
+
+    for vol in volumes {
+        if shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(letter) = vol.chars().find(char::is_ascii_alphabetic) else {
+            continue;
+        };
+        let upper = letter.to_ascii_uppercase();
+        let root = PathBuf::from(format!(r"{upper}:\"));
+        let Ok(mut src) = connect_ntfs_pipe(upper, lode_core::SourceId(0)) else {
+            continue;
+        };
+        let already_indexed = eng.status(false).roots.iter().any(|r| {
+            r.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches(['\\', '/']))
+        });
+
+        emit_event(
+            evt_tx,
+            wake,
+            WorkerEvent::Progress(IndexingProgress {
+                active: true,
+                current_root: Some(root.clone()),
+                files_done: 0,
+                message: if already_indexed {
+                    format!("Catching up {} via NTFS...", root.display())
+                } else {
+                    format!("Indexing {} names via NTFS...", root.display())
+                },
+            }),
+        );
+
+        let message = if already_indexed {
+            match eng.catch_up_volume(&root, &mut src, &lode_core::AllowAllAclChecker) {
+                Ok(lode_engine::CatchUpOutcome::UpToDate { summary, .. }) => {
+                    let changes = summary.upserted + summary.renamed + summary.deleted;
+                    format!("Updated {} ({changes} changes)", root.display())
+                }
+                Ok(lode_engine::CatchUpOutcome::Rescanned { summary, .. }) => {
+                    format!(
+                        "Indexed {} names ({} records)",
+                        root.display(),
+                        summary.total_records
+                    )
+                }
+                Err(e) => format!("NTFS catch-up failed for {}: {e}", root.display()),
+            }
+        } else {
+            match eng.index_volume_names_only(&root, &mut src, &lode_core::AllowAllAclChecker) {
+                Ok(summary) => format!(
+                    "Indexed {} names ({} records)",
+                    root.display(),
+                    summary.total_records
+                ),
+                Err(e) => format!("NTFS index failed for {}: {e}", root.display()),
+            }
+        };
+
+        if active_config.index_dir.is_some()
+            && let Err(e) = eng.save()
+        {
+            emit_event(evt_tx, wake, WorkerEvent::Error(e.to_string()));
+        }
+
+        let total_names = eng.status(false).name_records as u64;
+        emit_event(
+            evt_tx,
+            wake,
+            WorkerEvent::Progress(IndexingProgress {
+                active: false,
+                current_root: Some(root),
+                files_done: total_names,
+                message,
+            }),
+        );
+
+        let service_status = probe_service_status(active_config.mode);
+        let wsl_distros = probe_wsl_distros(eng, active_config.mode);
+        let engine_status = eng.status(true);
+        let network_folders = engine_status.network_folders.clone();
+        emit_event(
+            evt_tx,
+            wake,
+            WorkerEvent::StatusUpdated {
+                engine_status,
+                service_status,
+                wsl_distros,
+                network_folders,
+            },
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn handle_auto_index_ntfs_volumes(
+    _eng: &mut Engine,
+    _active_config: &EngineConfig,
+    _evt_tx: &mpsc::Sender<WorkerEvent>,
+    _wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+    _shutdown_requested: &Arc<AtomicBool>,
+) {
 }
 
 #[cfg(test)]
